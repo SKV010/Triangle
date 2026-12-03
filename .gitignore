@@ -4,3 +4,10 @@
 **/*.rs.bk
 *.pdb
 *.torrent
+/Assets
+# Android build output
+build/
+.gradle/
+*.apk
+*.aab
+local.properties
