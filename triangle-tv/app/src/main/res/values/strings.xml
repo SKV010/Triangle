@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Triangle TV</string>
+    <string name="brand_wordmark">Triangle</string>
+    <string name="leech_only_badge">LEECH-ONLY</string>
+    <string name="refresh">Refresh</string>
+    <string name="settings">Settings</string>
+    <string name="all_peers">All Peers</string>
+    <string name="no_media_title">No LAN media found yet</string>
+    <string name="no_media_subtitle">Start sharing on a phone or desktop Triangle node on the same Wi-Fi/LAN, or press Refresh.</string>
+    <string name="remote_hint_bar">OK Play  •  ◀ ▶ Navigate  •  CH▲/▼ Next/Prev  •  MENU Settings  •  BACK Exit</string>
+    <string name="connecting_peer">Connecting to peer…</string>
+    <string name="settings_title">Triangle TV Settings</string>
+    <string name="ram_cap_label">RAM Ring Buffer Cap (Strict Leech-Only)</string>
+    <string name="device_name_label">TV Device Name</string>
+</resources>

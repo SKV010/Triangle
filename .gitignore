@@ -1,0 +1,6 @@
+/target
+/dist
+/Stress_test
+**/*.rs.bk
+*.pdb
+*.torrent

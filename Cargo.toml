@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = [
+    "triangle-core",
+    "triangle-cli",
+    "triangle-desktop",
+    "triangle-ffi",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"

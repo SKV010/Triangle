@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#FF1A1A1A</color>
+    <color name="bg_sidebar">#FF181818</color>
+    <color name="bg_topbar">#FF161616</color>
+    <color name="bg_card">#FF111111</color>
+    <color name="bg_card_focus">#FF1E1E1E</color>
+    <color name="divider">#FF262626</color>
+    <color name="border_card">#FF2E2E2E</color>
+    <color name="accent_green">#FF1B7A2B</color>
+    <color name="online_green">#FF34D058</color>
+    <color name="focus_white">#FFFFFFFF</color>
+    <color name="text_primary">#FFE8E8E8</color>
+    <color name="text_secondary">#FFA0A0A0</color>
+    <color name="text_muted">#FF6C6C6C</color>
+    <color name="error_red">#FFFF6B6B</color>
+    <color name="hud_scrim">#CC111111</color>
+</resources>
