@@ -11,3 +11,5 @@ build/
 *.apk
 *.aab
 local.properties
+PROJECT_STATE.md
+SUPPORTED_FORMATS.md
