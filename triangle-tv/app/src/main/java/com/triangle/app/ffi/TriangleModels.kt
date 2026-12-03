@@ -163,7 +163,7 @@ fun formatBytes(bytes: Long): String {
 }
 
 private val KNOWN_EXTENSIONS = setOf(
-    "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv", "wmv",
+    "mp4", "m4v", "mkv", "webm", "mov", "ts", "ogv", "ogg", "3gp", "3g2",
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif",
 )
 

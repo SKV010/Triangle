@@ -61,7 +61,9 @@ impl PortableConfig {
         let mut seen = HashSet::new();
         self.shared_file_paths.retain(|p| {
             let trimmed_path = p.trim();
-            !trimmed_path.is_empty() && seen.insert(trimmed_path.to_owned())
+            !trimmed_path.is_empty()
+                && triangle_core::is_supported_video_path(Path::new(trimmed_path))
+                && seen.insert(trimmed_path.to_owned())
         });
         self.default_resolution = normalize_resolution_key(&self.default_resolution);
         self
@@ -184,6 +186,8 @@ mod tests {
             shared_file_paths: vec![
                 "E:\\media\\a.mp4".to_owned(),
                 "E:\\media\\a.mp4".to_owned(),
+                "E:\\media\\legacy.flv".to_owned(),
+                "E:\\media\\disc.m2ts".to_owned(),
                 "".to_owned(),
             ],
             default_resolution: "1080P".to_owned(),
@@ -214,12 +218,24 @@ mod tests {
             (MediaType::Video, "video/x-matroska".to_owned())
         );
         assert_eq!(
+            infer_media_type_and_mime(Path::new("stream.TS")),
+            (MediaType::Video, "video/mp2t".to_owned())
+        );
+        assert_eq!(
+            infer_media_type_and_mime(Path::new("clip.flv")),
+            (MediaType::Video, "application/octet-stream".to_owned())
+        );
+        assert_eq!(
+            infer_media_type_and_mime(Path::new("clip.avi")),
+            (MediaType::Video, "application/octet-stream".to_owned())
+        );
+        assert_eq!(
             infer_media_type_and_mime(Path::new("archive.rmvb")),
-            (MediaType::Video, "application/vnd.rn-realmedia".to_owned())
+            (MediaType::Video, "application/octet-stream".to_owned())
         );
         assert_eq!(
             infer_media_type_and_mime(Path::new("disc.ISO")),
-            (MediaType::Video, "application/x-iso9660-image".to_owned())
+            (MediaType::Video, "application/octet-stream".to_owned())
         );
         assert_eq!(
             infer_media_type_and_mime(Path::new("movie.mp4")),

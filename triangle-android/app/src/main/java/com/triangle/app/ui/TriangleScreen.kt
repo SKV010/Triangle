@@ -1,9 +1,17 @@
 package com.triangle.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -23,6 +31,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
@@ -35,15 +44,20 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -52,7 +66,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -63,23 +79,20 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoFile
-import androidx.compose.material.icons.filled.WifiTethering
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -87,6 +100,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,20 +110,30 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.triangle.app.R
 import com.triangle.app.ffi.FeedEntry
 import com.triangle.app.ffi.MediaItem
@@ -129,12 +153,15 @@ private sealed interface ThumbnailLoadState {
     data object Failed : ThumbnailLoadState
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun TriangleScreen(
     state: TriangleUiState,
     onToggleSharing: (Boolean) -> Unit,
     onUpdateDeviceName: (String) -> Unit,
+    onSaveSettings: (deviceName: String, ramBufferMb: Int, playVideoInBackground: Boolean, runInBackground: Boolean) -> Unit = { name, _, _, _ ->
+        onUpdateDeviceName(name)
+    },
     onSelectPeer: (String?) -> Unit,
     onAddFilesClick: () -> Unit,
     onUnshareMedia: (String) -> Unit,
@@ -164,6 +191,8 @@ fun TriangleScreen(
             queue = peerQueue,
             ramCachedBytes = state.ramCachedBytes,
             ramCapacityBytes = state.ramCapacityBytes,
+            ramBufferMb = state.ramBufferMb,
+            playVideoInBackground = state.playVideoInBackground,
             onSelectQueueItem = onOpenMedia,
             onClose = onClosePlayer,
             onTelemetry = onPlayerTelemetry,
@@ -173,6 +202,8 @@ fun TriangleScreen(
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showOnStreamCenter by remember { mutableStateOf(false) }
+    var thumbRetryNonce by remember { mutableIntStateOf(0) }
+    var refreshTapNonce by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
     val thumbStates = remember { mutableStateMapOf<String, ThumbnailLoadState>() }
     val thumbSemaphore = remember { Semaphore(2) }
@@ -213,10 +244,10 @@ fun TriangleScreen(
                 }
             }
             withContext(Dispatchers.Main) {
-                thumbStates[key] = if (loadedBitmap != null) {
-                    ThumbnailLoadState.Loaded(loadedBitmap)
+                if (loadedBitmap != null) {
+                    thumbStates[key] = ThumbnailLoadState.Loaded(loadedBitmap)
                 } else {
-                    ThumbnailLoadState.Failed
+                    thumbStates.remove(key)
                 }
             }
         }
@@ -253,23 +284,36 @@ fun TriangleScreen(
         }
     }
 
-    if (showSettingsDialog) {
-        SettingsDialog(
-            state = state,
-            onDismiss = { showSettingsDialog = false },
-            onSaveDeviceName = onUpdateDeviceName,
-            onSelectPeer = onSelectPeer,
-        )
-    }
-
-    Scaffold(
-        containerColor = TriangleColors.OledBlack,
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = TriangleColors.OledBlack,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             AnimatedContent(
                 targetState = showOnStreamCenter,
                 transitionSpec = {
-                    fadeIn(tween(200)) togetherWith fadeOut(tween(150))
+                    val transform = if (targetState) {
+                        slideInHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            initialOffsetX = { it },
+                        ) togetherWith slideOutHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            targetOffsetX = { -it / 3 },
+                        )
+                    } else {
+                        slideInHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            initialOffsetX = { -it / 3 },
+                        ) togetherWith slideOutHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            targetOffsetX = { it },
+                        )
+                    }
+                    ContentTransform(
+                        targetContentEnter = transform.targetContentEnter,
+                        initialContentExit = transform.initialContentExit,
+                        targetContentZIndex = if (targetState) 1f else -1f,
+                    )
                 },
                 label = "topbar_transition",
             ) { onStream ->
@@ -307,20 +351,52 @@ fun TriangleScreen(
                         },
                     )
                 } else {
-                    val refreshRotation by if (state.isRefreshing) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "refresh_spin")
-                        infiniteTransition.animateFloat(
-                            initialValue = 0f,
-                            targetValue = 360f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 750, easing = LinearEasing),
-                                repeatMode = RepeatMode.Restart,
-                            ),
-                            label = "refresh_angle",
-                        )
-                    } else {
-                        remember { mutableStateOf(0f) }
+                    val refreshAnim = remember { Animatable(0f) }
+                    LaunchedEffect(refreshTapNonce, state.isRefreshing) {
+                        if (state.isRefreshing) {
+                            while (true) {
+                                refreshAnim.animateTo(
+                                    targetValue = refreshAnim.value + 360f,
+                                    animationSpec = tween(durationMillis = 650, easing = LinearEasing),
+                                )
+                            }
+                        } else if (refreshTapNonce > 0 || refreshAnim.value % 360f != 0f) {
+                            val current = refreshAnim.value
+                            val nextTurn = (kotlin.math.floor((current / 360f).toDouble()).toFloat() + 1f) * 360f
+                            refreshAnim.animateTo(
+                                targetValue = nextTurn,
+                                animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
+                            )
+                            refreshAnim.snapTo(0f)
+                        }
                     }
+
+                    val streamColor by animateColorAsState(
+                        targetValue = if (state.sharingEnabled) Color(0xFFE50914) else Color(0xFF8A8A8A),
+                        animationSpec = tween(durationMillis = 180),
+                        label = "stream_icon_color",
+                    )
+
+                    val refreshInteraction = remember { MutableInteractionSource() }
+                    val refreshPressed by refreshInteraction.collectIsPressedAsState()
+                    val refreshScale by animateFloatAsState(
+                        targetValue = if (refreshPressed) 0.9f else 1.0f,
+                        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+                        label = "refresh_press_scale",
+                    )
+
+                    val settingsInteraction = remember { MutableInteractionSource() }
+                    val settingsPressed by settingsInteraction.collectIsPressedAsState()
+                    val settingsScale by animateFloatAsState(
+                        targetValue = if (settingsPressed) 0.9f else 1.0f,
+                        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+                        label = "settings_press_scale",
+                    )
+                    val settingsRotation by animateFloatAsState(
+                        targetValue = if (showSettingsDialog) 90f else 0f,
+                        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+                        label = "settings_rotation",
+                    )
 
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -348,43 +424,47 @@ fun TriangleScreen(
                         },
                         actions = {
                             IconButton(onClick = { onToggleSharing(!state.sharingEnabled) }) {
-                                Icon(
-                                    imageVector = Icons.Default.WifiTethering,
-                                    contentDescription = if (state.sharingEnabled) {
-                                        "Stream ON"
-                                    } else {
-                                        "Stream OFF"
-                                    },
-                                    tint = if (state.sharingEnabled) {
-                                        TriangleColors.StreamActiveGreen
-                                    } else {
-                                        TriangleColors.StreamInactiveRed
-                                    },
+                                BroadcastSignalIcon(
+                                    color = streamColor,
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                             IconButton(
                                 onClick = {
+                                    refreshTapNonce++
                                     val failedKeys = thumbStates.entries
-                                        .filter { it.value is ThumbnailLoadState.Failed }
+                                        .filter { it.value !is ThumbnailLoadState.Loaded }
                                         .map { it.key }
                                     failedKeys.forEach { thumbStates.remove(it) }
+                                    thumbRetryNonce++
                                     onRefresh()
                                 },
+                                interactionSource = refreshInteraction,
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
                                     contentDescription = "Refresh",
                                     tint = TriangleColors.TextPrimary,
                                     modifier = Modifier.graphicsLayer {
-                                        rotationZ = refreshRotation
+                                        rotationZ = refreshAnim.value
+                                        scaleX = refreshScale
+                                        scaleY = refreshScale
                                     },
                                 )
                             }
-                            IconButton(onClick = { showSettingsDialog = true }) {
+                            IconButton(
+                                onClick = { showSettingsDialog = true },
+                                interactionSource = settingsInteraction,
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Settings,
                                     contentDescription = "Settings",
                                     tint = TriangleColors.TextPrimary,
+                                    modifier = Modifier.graphicsLayer {
+                                        rotationZ = settingsRotation
+                                        scaleX = settingsScale
+                                        scaleY = settingsScale
+                                    },
                                 )
                             }
                         },
@@ -402,25 +482,28 @@ fun TriangleScreen(
             AnimatedContent(
                 targetState = showOnStreamCenter,
                 transitionSpec = {
-                    if (targetState) {
-                        (slideInHorizontally(
-                            animationSpec = tween(260, easing = FastOutSlowInEasing),
-                            initialOffsetX = { it / 4 },
-                        ) + fadeIn(tween(260, easing = FastOutSlowInEasing))) togetherWith
-                            (slideOutHorizontally(
-                                animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                targetOffsetX = { -it / 6 },
-                            ) + fadeOut(tween(200, easing = FastOutSlowInEasing)))
+                    val transform = if (targetState) {
+                        slideInHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            initialOffsetX = { it },
+                        ) togetherWith slideOutHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            targetOffsetX = { -it / 3 },
+                        )
                     } else {
-                        (slideInHorizontally(
-                            animationSpec = tween(260, easing = FastOutSlowInEasing),
-                            initialOffsetX = { -it / 4 },
-                        ) + fadeIn(tween(260, easing = FastOutSlowInEasing))) togetherWith
-                            (slideOutHorizontally(
-                                animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                targetOffsetX = { it / 6 },
-                            ) + fadeOut(tween(200, easing = FastOutSlowInEasing)))
+                        slideInHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            initialOffsetX = { -it / 3 },
+                        ) togetherWith slideOutHorizontally(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            targetOffsetX = { it },
+                        )
                     }
+                    ContentTransform(
+                        targetContentEnter = transform.targetContentEnter,
+                        initialContentExit = transform.initialContentExit,
+                        targetContentZIndex = if (targetState) 1f else -1f,
+                    )
                 },
                 label = "home_on_stream_transition",
             ) { onStream ->
@@ -432,7 +515,11 @@ fun TriangleScreen(
                         onUnshareMedia = onUnshareMedia,
                     )
                 } else {
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF0F0F0F)),
+                    ) {
                         Column(modifier = Modifier.fillMaxSize()) {
                             if (state.isBusy) {
                                 LinearProgressIndicator(
@@ -494,7 +581,7 @@ fun TriangleScreen(
                                         key = { "${it.peerNodeId ?: "local"}_${it.item.infohash}" },
                                     ) { entry ->
                                         val thumbState = thumbStates[entry.item.infohash]
-                                        LaunchedEffect(entry.item.infohash, thumbState == null) {
+                                        LaunchedEffect(entry.item.infohash, thumbRetryNonce) {
                                             if (thumbState == null) {
                                                 requestThumbnail(entry)
                                             }
@@ -564,6 +651,32 @@ fun TriangleScreen(
                     }
                 }
             }
+        }
+        }
+
+        val settingsImeVisible = WindowInsets.isImeVisible
+        BackHandler(enabled = showSettingsDialog && !settingsImeVisible) {
+            showSettingsDialog = false
+        }
+
+        AnimatedVisibility(
+            visible = showSettingsDialog,
+            enter = slideInHorizontally(
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                initialOffsetX = { it },
+            ),
+            exit = slideOutHorizontally(
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                targetOffsetX = { it },
+            ),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            FullScreenSettingsScreen(
+                state = state,
+                onDismiss = { showSettingsDialog = false },
+                onSaveSettings = onSaveSettings,
+                onSelectPeer = onSelectPeer,
+            )
         }
     }
 }
@@ -716,6 +829,7 @@ private fun OnStreamManagementBody(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(Color(0xFF0F0F0F))
                 .padding(horizontal = 24.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -758,7 +872,9 @@ private fun OnStreamManagementBody(
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0F0F0F)),
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -842,138 +958,414 @@ private fun OnStreamManagementBody(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SettingsDialog(
+private fun FullScreenSettingsScreen(
     state: TriangleUiState,
     onDismiss: () -> Unit,
-    onSaveDeviceName: (String) -> Unit,
+    onSaveSettings: (deviceName: String, ramBufferMb: Int, playVideoInBackground: Boolean, runInBackground: Boolean) -> Unit,
     onSelectPeer: (String?) -> Unit,
 ) {
-    var draftName by remember(state.deviceName) { mutableStateOf(state.deviceName) }
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val isImeVisible = WindowInsets.isImeVisible
+    var wasImeVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(isImeVisible) {
+        if (wasImeVisible && !isImeVisible) {
+            focusManager.clearFocus(force = true)
+        }
+        wasImeVisible = isImeVisible
+    }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = TriangleColors.ElevatedSurface,
-        titleContentColor = TriangleColors.TextPrimary,
-        textContentColor = TriangleColors.TextPrimary,
-        title = {
-            Text(
-                text = "Settings",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        },
-        text = {
-            Column(
+    var draftName by remember(state.deviceName) { mutableStateOf(state.deviceName) }
+    var draftRamMbText by remember(state.ramBufferMb) { mutableStateOf(state.ramBufferMb.toString()) }
+    var draftPlayInBg by remember(state.playVideoInBackground) { mutableStateOf(state.playVideoInBackground) }
+    var draftRunInBg by remember(state.runInBackground) { mutableStateOf(state.runInBackground) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    val dismissWithKeyboardCleared = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        onDismiss()
+    }
+
+    val saveAndClose = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        val parsedRam = (draftRamMbText.toIntOrNull() ?: state.ramBufferMb).coerceAtLeast(8)
+        onSaveSettings(draftName, parsedRam, draftPlayInBg, draftRunInBg)
+        onDismiss()
+    }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        cursorColor = Color.White,
+        focusedBorderColor = Color(0xFF8E8E8E),
+        unfocusedBorderColor = Color(0x24FFFFFF),
+        focusedLabelColor = Color(0xFF8E8E8E),
+        unfocusedLabelColor = Color(0xFF8E8E8E),
+    )
+
+    val switchColors = SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        checkedTrackColor = Color(0xFF3A3A3A),
+        checkedBorderColor = Color.Transparent,
+        uncheckedThumbColor = Color(0xFF8E8E8E),
+        uncheckedTrackColor = Color(0xFF222222),
+        uncheckedBorderColor = Color(0xFF3A3A3A),
+    )
+
+    Surface(
+        color = Color(0xFF0F0F0F),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            // Top Header Bar
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .height(56.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
-                    value = draftName,
-                    onValueChange = { draftName = it },
-                    singleLine = true,
-                    label = { Text("Device Name") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TriangleColors.TextPrimary,
-                        unfocusedTextColor = TriangleColors.TextPrimary,
-                        focusedBorderColor = TriangleColors.TextPrimary,
-                        unfocusedBorderColor = TriangleColors.DividerSubtle,
-                        focusedLabelColor = TriangleColors.TextSecondary,
-                        unfocusedLabelColor = TriangleColors.TextSecondary,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
+                IconButton(onClick = dismissWithKeyboardCleared) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White,
+                    )
+                }
                 Text(
-                    text = "RAM Buffer: ${formatBytes(state.ramCachedBytes)} / ${formatBytes(state.ramCapacityBytes)}",
-                    color = TriangleColors.TextSecondary,
-                    fontSize = 12.sp,
-                )
-
-                HorizontalDivider(color = TriangleColors.DividerSubtle)
-
-                Text(
-                    text = "Filter by Device",
-                    color = TriangleColors.TextPrimary,
-                    fontSize = 14.sp,
+                    text = "Settings",
+                    color = Color.White,
+                    fontSize = 18.sp,
                     fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp),
                 )
-
-                PeerFilterRow(
-                    label = "All Devices (${state.peers.size})",
-                    selected = state.selectedPeerId == null,
-                    onClick = { onSelectPeer(null) },
-                )
-
-                state.peers.forEach { peer ->
-                    PeerFilterRow(
-                        label = "${peer.deviceName} (${peer.host}:${peer.catalogPort})",
-                        selected = state.selectedPeerId == peer.nodeId,
-                        onClick = { onSelectPeer(peer.nodeId) },
+                TextButton(onClick = saveAndClose) {
+                    Text(
+                        text = "Save",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val trimmed = draftName.trim()
-                    if (trimmed.isNotEmpty() && trimmed != state.deviceName) {
-                        onSaveDeviceName(trimmed)
-                    }
-                    onDismiss()
-                },
+
+            // Scrollable Settings Body
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = null,
-                    tint = TriangleColors.TextPrimary,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Done", color = TriangleColors.TextPrimary)
+                // Device Section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Device",
+                        color = Color(0xFF8E8E8E),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF161616))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = draftName,
+                            onValueChange = { draftName = it },
+                            singleLine = true,
+                            label = { Text("Device Name") },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = draftRamMbText,
+                            onValueChange = { input ->
+                                draftRamMbText = input.filter { it.isDigit() }.take(5)
+                            },
+                            singleLine = true,
+                            label = { Text("RAM Buffer (min 8 MB)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            textStyle = TextStyle(fontFeatureSettings = "tnum"),
+                            trailingIcon = {
+                                Text(
+                                    text = "MB",
+                                    color = Color(0xFF8E8E8E),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(end = 14.dp),
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (!focusState.isFocused) {
+                                        val parsed = draftRamMbText.toIntOrNull()
+                                        if (parsed == null || parsed < 8) {
+                                            draftRamMbText = "8"
+                                        }
+                                    }
+                                },
+                        )
+                    }
+                }
+
+                // Background Section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Background",
+                        color = Color(0xFF8E8E8E),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF161616))
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        SettingsToggleRow(
+                            title = "Play video in background",
+                            subtitle = "Keep audio playing when leaving the app or locking screen",
+                            checked = draftPlayInBg,
+                            switchColors = switchColors,
+                            onCheckedChange = { draftPlayInBg = it },
+                        )
+                        SettingsToggleRow(
+                            title = "Run triangle in background",
+                            subtitle = "Keep LAN sharing and peer discovery active in background",
+                            checked = draftRunInBg,
+                            switchColors = switchColors,
+                            onCheckedChange = { enabled ->
+                                draftRunInBg = enabled
+                                if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.POST_NOTIFICATIONS,
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!granted) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                // Filter by Device Section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Filter by Device",
+                        color = Color(0xFF8E8E8E),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF161616))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        PeerFilterRow(
+                            title = "All Devices (${state.peers.size})",
+                            subtitle = null,
+                            selected = state.selectedPeerId == null,
+                            onClick = { onSelectPeer(null) },
+                        )
+
+                        state.peers.forEach { peer ->
+                            PeerFilterRow(
+                                title = peer.deviceName,
+                                subtitle = "${peer.host}:${peer.catalogPort}",
+                                selected = state.selectedPeerId == peer.nodeId,
+                                onClick = { onSelectPeer(peer.nodeId) },
+                            )
+                        }
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TriangleColors.TextSecondary)
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
 private fun PeerFilterRow(
-    label: String,
+    title: String,
+    subtitle: String?,
     selected: Boolean,
     onClick: () -> Unit,
+) {
+    val rowBg by animateColorAsState(
+        targetValue = if (selected) Color(0xFF262626) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "peer_filter_bg",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(rowBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = if (selected) Color.White else Color(0xFFD0D0D0),
+                fontSize = 14.5.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = Color(0xFF8E8E8E),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF3A3A3A)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .border(1.5.dp, Color(0xFF4D4D4D), CircleShape),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    switchColors: androidx.compose.material3.SwitchColors,
+    onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) TriangleColors.CardSurface else TriangleColors.ElevatedSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(
-            selected = selected,
-            onClick = onClick,
-            colors = RadioButtonDefaults.colors(
-                selectedColor = TriangleColors.StreamActiveGreen,
-                unselectedColor = TriangleColors.TextSecondary,
-            ),
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Normal,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = Color(0xFF8E8E8E),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+            )
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = switchColors,
         )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-            text = label,
-            color = if (selected) TriangleColors.TextPrimary else TriangleColors.TextSecondary,
-            fontSize = 13.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+    }
+}
+
+/**
+ * Exact 1:1 broadcast signal icon matching `triangle-desktop`'s `draw_broadcast_signal_icon`
+ * (center solid dot + 3 symmetric curved signal arcs on left and right).
+ */
+@Composable
+private fun BroadcastSignalIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val scale = size.minDimension / 22f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        drawCircle(
+            color = color,
+            radius = 2.4f * scale,
+            center = Offset(cx, cy),
         )
+        val strokeWidth = 1.9f * scale
+        val radii = floatArrayOf(5.0f * scale, 7.6f * scale, 10.2f * scale)
+        for (r in radii) {
+            val topLeft = Offset(cx - r, cy - r)
+            val arcSize = Size(r * 2f, r * 2f)
+            // Right curved arc (-48 deg to +48 deg)
+            drawArc(
+                color = color,
+                startAngle = -48f,
+                sweepAngle = 96f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+            )
+            // Left curved arc (132 deg to 228 deg)
+            drawArc(
+                color = color,
+                startAngle = 132f,
+                sweepAngle = 96f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+            )
+        }
     }
 }

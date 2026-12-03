@@ -578,8 +578,8 @@ impl MpvLibrary {
         if width == 0 || height == 0 {
             return None;
         }
-        self.extract_sw_thumbnail_attempt(file_path, width, height, Some("10%"), 22)
-            .or_else(|| self.extract_sw_thumbnail_attempt(file_path, width, height, None, 35))
+        self.extract_sw_thumbnail_attempt(file_path, width, height, true, 80)
+            .or_else(|| self.extract_sw_thumbnail_attempt(file_path, width, height, false, 80))
     }
 
     fn extract_sw_thumbnail_attempt(
@@ -587,7 +587,7 @@ impl MpvLibrary {
         file_path: &str,
         width: usize,
         height: usize,
-        start_pos: Option<&str>,
+        seek_safely: bool,
         max_polls: usize,
     ) -> Option<(Vec<u8>, Option<u64>)> {
         unsafe {
@@ -597,6 +597,7 @@ impl MpvLibrary {
             }
             for &(k, v) in &[
                 ("vo", "libmpv"),
+                ("vid", "1"),
                 ("hwdec", "no"),
                 ("aid", "no"),
                 ("sid", "no"),
@@ -611,12 +612,6 @@ impl MpvLibrary {
                     self.terminate_destroy(handle);
                     return None;
                 }
-            }
-            if let Some(pos) = start_pos
-                && self.set_option_string(handle, "start", pos).is_err()
-            {
-                self.terminate_destroy(handle);
-                return None;
             }
             if self.initialize(handle).is_err() {
                 self.terminate_destroy(handle);
@@ -638,6 +633,8 @@ impl MpvLibrary {
 
             let mut buf = vec![0u8; width * height * 4];
             let mut file_ready = false;
+            let mut seeking = false;
+            let mut seek_issued = false;
             let mut result = None;
 
             for _ in 0..max_polls {
@@ -646,15 +643,49 @@ impl MpvLibrary {
                     let ev = &*ev_ptr;
                     match ev.event_id {
                         MPV_EVENT_END_FILE => break,
-                        MPV_EVENT_FILE_LOADED
-                        | MPV_EVENT_VIDEO_RECONFIG
-                        | MPV_EVENT_PLAYBACK_RESTART => {
+                        MPV_EVENT_FILE_LOADED => {
+                            if seek_safely && !seek_issued {
+                                seek_issued = true;
+                                if let Some(dur) = self
+                                    .get_property_string(handle, "duration")
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .filter(|d| d.is_finite() && *d >= 1.0)
+                                {
+                                    let target = (dur * 0.1).min(2.0);
+                                    if target >= 0.25
+                                        && self
+                                            .command_async(
+                                                handle,
+                                                2,
+                                                &[
+                                                    "seek",
+                                                    &format!("{target:.3}"),
+                                                    "absolute+keyframes",
+                                                ],
+                                            )
+                                            .is_ok()
+                                    {
+                                        seeking = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !seeking {
+                                file_ready = true;
+                            }
+                        }
+                        MPV_EVENT_PLAYBACK_RESTART => {
+                            seeking = false;
+                            file_ready = true;
+                        }
+                        MPV_EVENT_VIDEO_RECONFIG if !seeking => {
                             file_ready = true;
                         }
                         _ => {}
                     }
                 }
                 if file_ready
+                    && !seeking
                     && (self.render_update(sw_ctx) & MPV_RENDER_UPDATE_FRAME) != 0
                     && self.render_sw_frame(sw_ctx, width, height, &mut buf).is_ok()
                 {

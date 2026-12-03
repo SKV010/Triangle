@@ -47,11 +47,9 @@ struct ThumbnailStore {
     provider: Option<ThumbnailProvider>,
 }
 
-/// Comprehensive list of VLC / FFmpeg / `libmpv` supported video container extensions (lowercase).
+/// Cross-client video container extensions supported by both `libmpv` (PC) and Media3 (Android) (lowercase).
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "mpe",
-    "mpv", "m2v", "ts", "m2ts", "mts", "vob", "ogv", "ogg", "3gp", "3g2", "rm", "rmvb", "divx",
-    "xvid", "wtv", "mxf", "nut", "y4m", "bik", "drc", "gifv", "nsv", "roq", "svi", "amv", "iso",
+    "mp4", "m4v", "mkv", "webm", "mov", "ts", "ogv", "ogg", "3gp", "3g2",
 ];
 
 /// Image file extensions explicitly excluded from Triangle catalog and stream sharing.
@@ -84,23 +82,24 @@ pub fn is_image_mime_type(mime: &str) -> bool {
     mime.trim().to_ascii_lowercase().starts_with("image/")
 }
 
-/// Returns `true` if `mime` identifies a video stream or known video container MIME type.
+/// Returns `true` if `mime` identifies a supported cross-OS video container MIME type.
 pub fn is_supported_video_mime(mime: &str) -> bool {
     let lower = mime.trim().to_ascii_lowercase();
     let media_essence = lower.split(';').next().unwrap_or("").trim();
-    media_essence.starts_with("video/")
-        || matches!(
-            media_essence,
-            "application/x-matroska"
-                | "application/vnd.rn-realmedia"
-                | "application/vnd.rn-realmedia-vbr"
-                | "application/mxf"
-                | "application/ogg"
-                | "application/mp4"
-                | "application/x-iso9660-image"
-                | "application/x-shockwave-flash"
-                | "application/x-mpegurl"
-        )
+    matches!(
+        media_essence,
+        "video/mp4"
+            | "application/mp4"
+            | "video/x-matroska"
+            | "application/x-matroska"
+            | "video/webm"
+            | "video/quicktime"
+            | "video/mp2t"
+            | "video/ogg"
+            | "application/ogg"
+            | "video/3gpp"
+            | "video/3gpp2"
+    )
 }
 
 /// Infers an appropriate HTTP MIME type for a video filename or extension.
@@ -116,18 +115,10 @@ pub fn infer_video_mime_from_name(name: &str) -> &'static str {
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
-        "avi" | "divx" | "xvid" => "video/x-msvideo",
-        "wmv" => "video/x-ms-wmv",
-        "asf" | "wtv" => "video/x-ms-asf",
-        "flv" | "f4v" => "video/x-flv",
-        "mpg" | "mpeg" | "mpe" | "mpv" | "m2v" | "vob" => "video/mpeg",
-        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "ts" => "video/mp2t",
         "ogv" | "ogg" => "video/ogg",
         "3gp" => "video/3gpp",
         "3g2" => "video/3gpp2",
-        "rm" | "rmvb" => "application/vnd.rn-realmedia",
-        "mxf" => "application/mxf",
-        "iso" => "application/x-iso9660-image",
         _ => "application/octet-stream",
     }
 }
@@ -162,22 +153,22 @@ pub fn validate_video_share_input(
     let path_ext = path.extension().and_then(|e| e.to_str());
     let title_ext = title.and_then(filename_extension);
 
-    if let Some(ext) = path_ext.filter(|e| is_blocked_image_extension(e)) {
-        return Err(TriangleError::InvalidConfig {
-            reason: format!("image files (.{ext}) are not supported"),
-        });
-    }
-    if let Some(ext) = title_ext.filter(|e| is_blocked_image_extension(e)) {
+    if let Some(ext) = [path_ext, title_ext]
+        .into_iter()
+        .flatten()
+        .find(|e| is_blocked_image_extension(e))
+    {
         return Err(TriangleError::InvalidConfig {
             reason: format!("image files (.{ext}) are not supported"),
         });
     }
 
+    let has_any_ext = path_ext.is_some() || title_ext.is_some();
     let has_video_ext =
         path_ext.is_some_and(is_supported_video_extension) || title_ext.is_some_and(is_supported_video_extension);
     let has_video_mime = mime_type.is_some_and(is_supported_video_mime);
 
-    if has_video_ext || has_video_mime {
+    if has_video_ext || (!has_any_ext && has_video_mime) {
         Ok(())
     } else {
         let label = title
@@ -195,14 +186,14 @@ pub fn is_valid_video_catalog_item(item: &MediaItem) -> bool {
     if item.infohash.trim().is_empty() || item.media_type != MediaType::Video {
         return false;
     }
-    if is_image_mime_type(&item.mime_type) {
-        return false;
-    }
     let title_ext = filename_extension(&item.title);
     if title_ext.is_some_and(is_blocked_image_extension) {
         return false;
     }
-    title_ext.is_some_and(is_supported_video_extension) || is_supported_video_mime(&item.mime_type)
+    if let Some(ext) = title_ext {
+        return is_supported_video_extension(ext);
+    }
+    is_supported_video_mime(&item.mime_type)
 }
 
 /// Media classification for shared catalog items (video-only).
@@ -367,6 +358,18 @@ impl CatalogState {
         {
             item.duration_secs = Some(duration_secs);
         }
+    }
+
+    pub fn get_media_duration(&self, infohash: &str) -> Option<u64> {
+        let key = infohash.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.items
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&key).and_then(|item| item.duration_secs))
+            .filter(|&d| d > 0)
     }
 
     pub fn list_items(&self) -> Vec<MediaItem> {
@@ -608,6 +611,17 @@ async fn get_catalog_handler(
     }
 }
 
+fn build_thumb_response(bytes: Vec<u8>, duration_secs: Option<u64>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    if let Some(dur) = duration_secs.filter(|&d| d > 0)
+        && let Ok(val) = HeaderValue::from_str(&dur.to_string())
+    {
+        headers.insert(header::HeaderName::from_static("x-duration-secs"), val);
+    }
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
 async fn get_thumb_handler(
     AxumPath(infohash): AxumPath<String>,
     State(state): State<CatalogState>,
@@ -619,14 +633,21 @@ async fn get_thumb_handler(
     if key.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let started = Instant::now();
 
     if let Some(bytes) = state.get_thumbnail(&key) {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "image/jpeg")],
-            bytes,
-        )
-            .into_response();
+        let duration_secs = state.get_media_duration(&key);
+        let byte_len = bytes.len();
+        tracing::debug!(
+            subsystem = "catalog",
+            infohash = %key,
+            source = "cache_hit",
+            bytes = byte_len,
+            latency_ms = started.elapsed().as_millis() as u64,
+            duration_secs = ?duration_secs,
+            "served /thumb"
+        );
+        return build_thumb_response(bytes, duration_secs);
     }
 
     if let Some(provider) = state.thumbnail_provider() {
@@ -636,15 +657,27 @@ async fn get_thumb_handler(
             && !bytes.is_empty()
         {
             state.set_thumbnail(&key, bytes.clone());
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "image/jpeg")],
-                bytes,
-            )
-                .into_response();
+            let duration_secs = state.get_media_duration(&key);
+            let byte_len = bytes.len();
+            tracing::debug!(
+                subsystem = "catalog",
+                infohash = %key,
+                source = "extracted",
+                bytes = byte_len,
+                latency_ms = started.elapsed().as_millis() as u64,
+                duration_secs = ?duration_secs,
+                "served /thumb"
+            );
+            return build_thumb_response(bytes, duration_secs);
         }
     }
 
+    tracing::warn!(
+        subsystem = "catalog",
+        infohash = %key,
+        latency_ms = started.elapsed().as_millis() as u64,
+        "failed to serve /thumb"
+    );
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -1500,18 +1533,28 @@ mod tests {
     }
 
     #[test]
-    fn video_validation_supports_vlc_containers_and_rejects_images() {
+    fn video_validation_supports_cross_client_containers_and_rejects_dead_and_image_formats() {
         for ext in [
-            "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg",
-            "mpe", "mpv", "m2v", "ts", "m2ts", "mts", "vob", "ogv", "ogg", "3gp", "3g2", "rm",
-            "rmvb", "divx", "xvid", "wtv", "mxf", "nut", "y4m", "bik", "drc", "gifv", "nsv", "roq",
-            "svi", "amv", "iso",
+            "mp4", "m4v", "mkv", "webm", "mov", "ts", "ogv", "ogg", "3gp", "3g2",
         ] {
             let upper = format!("sample.{}", ext.to_ascii_uppercase());
             assert!(is_supported_video_extension(ext), "missing {ext}");
             assert!(
                 validate_video_share_input(std::path::Path::new(&upper), None, None).is_ok(),
                 "share validation failed for {upper}"
+            );
+        }
+
+        for dead_ext in [
+            "avi", "roq", "bik", "nsv", "svi", "amv", "drc", "y4m", "nut", "gifv", "iso", "f4v",
+            "rm", "rmvb", "divx", "xvid", "wtv", "mxf", "wmv", "asf", "mpe", "mpv", "m2v",
+            "m2ts", "mts", "mpg", "mpeg", "vob", "flv",
+        ] {
+            let file = format!("legacy.{dead_ext}");
+            assert!(!is_supported_video_extension(dead_ext), "dead {dead_ext} still enabled");
+            assert!(
+                validate_video_share_input(std::path::Path::new(&file), None, None).is_err(),
+                "dead extension {file} should be rejected"
             );
         }
 
@@ -1544,6 +1587,29 @@ mod tests {
             .is_err()
         );
 
+        assert!(!is_supported_video_mime("video/x-msvideo"));
+        assert!(!is_supported_video_mime("video/avi"));
+        assert!(!is_supported_video_mime("video/x-flv"));
+        assert!(is_supported_video_mime("video/mp4"));
+        assert!(is_supported_video_mime("application/mp4"));
+        assert!(is_supported_video_mime("video/x-matroska"));
+        assert!(is_supported_video_mime("application/x-matroska"));
+        assert!(is_supported_video_mime("video/webm"));
+        assert!(is_supported_video_mime("video/quicktime"));
+        assert!(is_supported_video_mime("video/mp2t"));
+        assert!(is_supported_video_mime("video/ogg"));
+        assert!(is_supported_video_mime("application/ogg"));
+        assert!(is_supported_video_mime("video/3gpp"));
+        assert!(is_supported_video_mime("video/3gpp2"));
+        assert!(
+            validate_video_share_input(
+                std::path::Path::new("movie.avi"),
+                None,
+                Some("video/x-msvideo"),
+            )
+            .is_err()
+        );
+
         let image_item = MediaItem {
             infohash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             title: "photo.jpg".to_owned(),
@@ -1554,7 +1620,7 @@ mod tests {
         };
         assert!(!is_valid_video_catalog_item(&image_item));
 
-        let iso_item = MediaItem {
+        let dead_iso_item = MediaItem {
             infohash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             title: "bluray.ISO".to_owned(),
             media_type: MediaType::Video,
@@ -1562,7 +1628,17 @@ mod tests {
             mime_type: "application/x-iso9660-image".to_owned(),
             duration_secs: None,
         };
-        assert!(is_valid_video_catalog_item(&iso_item));
+        assert!(!is_valid_video_catalog_item(&dead_iso_item));
+
+        let mkv_item = MediaItem {
+            infohash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            title: "movie.MKV".to_owned(),
+            media_type: MediaType::Video,
+            size_bytes: 4096,
+            mime_type: "application/x-matroska".to_owned(),
+            duration_secs: None,
+        };
+        assert!(is_valid_video_catalog_item(&mkv_item));
     }
 
     #[tokio::test]

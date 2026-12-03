@@ -58,10 +58,7 @@ enum class MediaType(val wireName: String) {
 
 object VideoFormats {
     val SUPPORTED_EXTENSIONS: Set<String> = setOf(
-        "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "asf", "flv", "f4v",
-        "mpg", "mpeg", "mpe", "mpv", "m2v", "ts", "m2ts", "mts", "vob", "ogv",
-        "ogg", "3gp", "3g2", "rm", "rmvb", "divx", "xvid", "wtv", "mxf", "nut",
-        "y4m", "bik", "drc", "gifv", "nsv", "roq", "svi", "amv", "iso",
+        "mp4", "m4v", "mkv", "webm", "mov", "ts", "ogv", "ogg", "3gp", "3g2",
     )
 
     val BLOCKED_IMAGE_EXTENSIONS: Set<String> = setOf(
@@ -69,16 +66,18 @@ object VideoFormats {
         "svg", "ico", "avif",
     )
 
-    private val SUPPORTED_CONTAINER_MIMES: Set<String> = setOf(
-        "application/x-matroska",
-        "application/vnd.rn-realmedia",
-        "application/vnd.rn-realmedia-vbr",
-        "application/mxf",
-        "application/ogg",
+    private val SUPPORTED_VIDEO_MIMES: Set<String> = setOf(
+        "video/mp4",
         "application/mp4",
-        "application/x-iso9660-image",
-        "application/x-shockwave-flash",
-        "application/x-mpegurl",
+        "video/x-matroska",
+        "application/x-matroska",
+        "video/webm",
+        "video/quicktime",
+        "video/mp2t",
+        "video/ogg",
+        "application/ogg",
+        "video/3gpp",
+        "video/3gpp2",
     )
 
     private fun extractExtension(name: String): String {
@@ -92,14 +91,15 @@ object VideoFormats {
 
     fun isSupportedVideoMime(mime: String?): Boolean {
         val essence = mime?.trim()?.lowercase(Locale.US)?.substringBefore(';')?.trim() ?: return false
-        return essence.startsWith("video/") || essence in SUPPORTED_CONTAINER_MIMES
+        return essence in SUPPORTED_VIDEO_MIMES
     }
 
     fun isSupportedShareCandidate(displayName: String, rawMime: String?): Boolean {
         if (isImageMime(rawMime)) return false
         val ext = extractExtension(displayName)
         if (ext in BLOCKED_IMAGE_EXTENSIONS) return false
-        return ext in SUPPORTED_EXTENSIONS || isSupportedVideoMime(rawMime)
+        if (ext.isNotEmpty()) return ext in SUPPORTED_EXTENSIONS
+        return isSupportedVideoMime(rawMime)
     }
 
     fun resolveMimeType(displayName: String, rawMime: String?): String {
@@ -111,18 +111,10 @@ object VideoFormats {
             "mkv" -> "video/x-matroska"
             "webm" -> "video/webm"
             "mov" -> "video/quicktime"
-            "avi", "divx", "xvid" -> "video/x-msvideo"
-            "wmv" -> "video/x-ms-wmv"
-            "asf", "wtv" -> "video/x-ms-asf"
-            "flv", "f4v" -> "video/x-flv"
-            "mpg", "mpeg", "mpe", "mpv", "m2v", "vob" -> "video/mpeg"
-            "ts", "m2ts", "mts" -> "video/mp2t"
+            "ts" -> "video/mp2t"
             "ogv", "ogg" -> "video/ogg"
             "3gp" -> "video/3gpp"
             "3g2" -> "video/3gpp2"
-            "rm", "rmvb" -> "application/vnd.rn-realmedia"
-            "mxf" -> "application/mxf"
-            "iso" -> "application/x-iso9660-image"
             else -> "application/octet-stream"
         }
     }
@@ -131,7 +123,8 @@ object VideoFormats {
         if (isImageMime(item.mimeType)) return false
         val ext = extractExtension(item.title)
         if (ext in BLOCKED_IMAGE_EXTENSIONS) return false
-        return ext in SUPPORTED_EXTENSIONS || isSupportedVideoMime(item.mimeType)
+        if (ext.isNotEmpty()) return ext in SUPPORTED_EXTENSIONS
+        return isSupportedVideoMime(item.mimeType)
     }
 }
 

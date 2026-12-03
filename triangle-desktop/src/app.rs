@@ -6250,6 +6250,8 @@ async fn backend_loop(
     let active_infohash: Arc<std::sync::RwLock<Option<String>>> =
         Arc::new(std::sync::RwLock::new(None));
     let mut shared_paths_by_hash: HashMap<String, String> = HashMap::new();
+    let provider_paths: Arc<std::sync::RwLock<HashMap<String, String>>> =
+        Arc::new(std::sync::RwLock::new(HashMap::new()));
     let mut extracted_local_thumbs: HashSet<String> = HashSet::new();
     let thumb_fetch_sem = Arc::new(tokio::sync::Semaphore::new(2));
     let poll_notify = Arc::new(Notify::new());
@@ -6262,43 +6264,59 @@ async fn backend_loop(
     let mut library = AssetLibrary::load_from(&library_path);
     publish_library_snapshot(&library, false, &shared_state, &repaint_ctx);
 
-    let thumb_tx = mpv_lib.map(|lib| {
+    let thumb_tx = mpv_lib.clone().map(|lib| {
         let (tx, rx) = mpsc::channel::<(String, String)>();
-        let ss = Arc::clone(&shared_state);
-        let rctx = repaint_ctx.clone();
-        let snode = Arc::clone(&shared_node);
-        std::thread::spawn(move || {
-            while let Ok((infohash, path)) = rx.recv() {
-                if let Some((rgba, duration_secs)) =
-                    lib.extract_sw_thumbnail_and_duration(&path, 240, 135)
-                {
-                    if let Ok(guard) = snode.read()
-                        && let Some(n) = guard.as_ref()
-                    {
-                        if let Some(jpeg) = encode_rgba_to_jpeg(&rgba, 240, 135) {
-                            n.set_thumbnail(infohash.clone(), jpeg);
-                        }
-                        if let Some(dur) = duration_secs.filter(|&d| d > 0) {
-                            n.set_media_duration(infohash.clone(), dur);
-                        }
-                    }
-                    if let Ok(mut guard) = ss.lock() {
-                        if let Some(dur) = duration_secs.filter(|&d| d > 0) {
-                            for item in &mut guard.local_items {
-                                if item.infohash == infohash {
-                                    item.duration_secs = Some(dur);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..2 {
+            let worker_lib = Arc::clone(&lib);
+            let worker_rx = Arc::clone(&shared_rx);
+            let ss = Arc::clone(&shared_state);
+            let rctx = repaint_ctx.clone();
+            let snode = Arc::clone(&shared_node);
+            let _ = std::thread::Builder::new()
+                .name(format!("triangle-thumb-{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_job = {
+                            let Ok(rx_guard) = worker_rx.lock() else {
+                                break;
+                            };
+                            rx_guard.recv().ok()
+                        };
+                        let Some((infohash, path)) = next_job else {
+                            break;
+                        };
+                        if let Some((rgba, duration_secs)) =
+                            worker_lib.extract_sw_thumbnail_and_duration(&path, 320, 180)
+                        {
+                            if let Ok(guard) = snode.read()
+                                && let Some(n) = guard.as_ref()
+                            {
+                                if let Some(jpeg) = encode_rgba_to_jpeg(&rgba, 320, 180) {
+                                    n.set_thumbnail(infohash.clone(), jpeg);
+                                }
+                                if let Some(dur) = duration_secs.filter(|&d| d > 0) {
+                                    n.set_media_duration(infohash.clone(), dur);
                                 }
                             }
+                            if let Ok(mut guard) = ss.lock() {
+                                if let Some(dur) = duration_secs.filter(|&d| d > 0) {
+                                    for item in &mut guard.local_items {
+                                        if item.infohash == infohash {
+                                            item.duration_secs = Some(dur);
+                                        }
+                                    }
+                                }
+                                guard.push_thumbnail(infohash, [320, 180], rgba);
+                                guard.bump(&rctx);
+                            }
+                        } else if let Ok(mut guard) = ss.lock() {
+                            guard.failed_thumbnails.insert(infohash);
+                            guard.bump(&rctx);
                         }
-                        guard.push_thumbnail(infohash, [240, 135], rgba);
-                        guard.bump(&rctx);
                     }
-                } else if let Ok(mut guard) = ss.lock() {
-                    guard.failed_thumbnails.insert(infohash);
-                    guard.bump(&rctx);
-                }
-            }
-        });
+                });
+        }
         tx
     });
 
@@ -6307,8 +6325,30 @@ async fn backend_loop(
             if let Ok(mut guard) = shared_node.write() {
                 *guard = Some(Arc::clone(&n));
             }
+            if let Some(lib) = mpv_lib.as_ref().map(Arc::clone) {
+                let paths_ref = Arc::clone(&provider_paths);
+                let snode_ref = Arc::clone(&shared_node);
+                n.set_thumbnail_provider(Some(Arc::new(move |infohash: &str| {
+                    let path = paths_ref
+                        .read()
+                        .ok()
+                        .and_then(|map| map.get(infohash).cloned())?;
+                    let (rgba, duration_secs) =
+                        lib.extract_sw_thumbnail_and_duration(&path, 320, 180)?;
+                    if let Some(dur) = duration_secs.filter(|&d| d > 0)
+                        && let Ok(guard) = snode_ref.read()
+                        && let Some(node_ref) = guard.as_ref()
+                    {
+                        node_ref.set_media_duration(infohash.to_owned(), dur);
+                    }
+                    encode_rgba_to_jpeg(&rgba, 320, 180)
+                })));
+            }
             node = Some(n);
             shared_paths_by_hash = map;
+            if let Ok(mut guard) = provider_paths.write() {
+                *guard = shared_paths_by_hash.clone();
+            }
             sync_library_with_node(
                 node.as_ref(),
                 &cfg,
@@ -6322,6 +6362,9 @@ async fn backend_loop(
             )
             .await;
             if let Some(n) = &node {
+                if let Ok(mut guard) = provider_paths.write() {
+                    *guard = shared_paths_by_hash.clone();
+                }
                 let local_items = n.local_catalog();
                 enqueue_local_thumbs(
                     &local_items,
@@ -6366,7 +6409,7 @@ async fn backend_loop(
                     let _ = old.shutdown().await;
                 }
                 cfg = new_cfg.normalized();
-                let _ = cfg.save_to(&cfg_path);
+                // Config was already persisted by the UI Save handler before queuing RestartNode.
                 match start_node_from_config(&mut cfg, &cfg_path, Arc::clone(&hq_telemetry)).await {
                     Ok((n, map)) => {
                         if let Ok(mut guard) = shared_node.write() {
@@ -6474,6 +6517,9 @@ async fn backend_loop(
                         }
                     }
                     let _ = cfg.save_to(&cfg_path);
+                    if let Ok(mut guard) = provider_paths.write() {
+                        *guard = shared_paths_by_hash.clone();
+                    }
                     let local_items = n.local_catalog();
                     enqueue_local_thumbs(
                         &local_items,
@@ -6742,6 +6788,9 @@ async fn backend_loop(
                 break;
             }
         }
+        if let Ok(mut guard) = provider_paths.write() {
+            *guard = shared_paths_by_hash.clone();
+        }
     }
     poll_task.abort();
 }
@@ -6999,9 +7048,17 @@ mod tests {
         assert!(is_supported_media_path(std::path::Path::new("movie.MP4")));
         assert!(is_supported_media_path(std::path::Path::new("clip.mkv")));
         assert!(is_supported_media_path(std::path::Path::new("stream.Ts")));
-        assert!(is_supported_media_path(std::path::Path::new("legacy.RMVB")));
-        assert!(is_supported_media_path(std::path::Path::new("disc.ISO")));
-        assert!(is_supported_media_path(std::path::Path::new("raw.y4m")));
+        assert!(is_supported_media_path(std::path::Path::new("capture.MOV")));
+        assert!(!is_supported_media_path(std::path::Path::new("legacy.RMVB")));
+        assert!(is_supported_media_path(std::path::Path::new("clip.webm")));
+        assert!(!is_supported_media_path(std::path::Path::new("disc.ISO")));
+        assert!(!is_supported_media_path(std::path::Path::new("disc.M2TS")));
+        assert!(!is_supported_media_path(std::path::Path::new("clip.flv")));
+        assert!(!is_supported_media_path(std::path::Path::new("clip.avi")));
+        assert!(!is_supported_media_path(std::path::Path::new("clip.mpeg")));
+        assert!(!is_supported_media_path(std::path::Path::new("clip.mpg")));
+        assert!(!is_supported_media_path(std::path::Path::new("raw.y4m")));
+        assert!(!is_supported_media_path(std::path::Path::new("legacy.wmv")));
         assert!(!is_supported_media_path(std::path::Path::new("photo.jpg")));
         assert!(!is_supported_media_path(std::path::Path::new("pic.PNG")));
         assert!(!is_supported_media_path(std::path::Path::new("pic.webp")));

@@ -130,6 +130,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -165,6 +166,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -180,7 +184,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.triangle.app.ffi.FeedEntry
@@ -247,6 +252,8 @@ fun VideoPlayerSheet(
     queue: List<FeedEntry>,
     ramCachedBytes: Long,
     ramCapacityBytes: Long,
+    ramBufferMb: Int = 64,
+    playVideoInBackground: Boolean = false,
     onSelectQueueItem: (FeedEntry) -> Unit,
     onClose: () -> Unit,
     onTelemetry: (level: String, subsystem: String, message: String, details: Map<String, String>) -> Unit = { _, _, _, _ -> },
@@ -328,27 +335,29 @@ fun VideoPlayerSheet(
     var gestureSeekDeltaMs by remember(stream.streamUrl) { mutableLongStateOf(0L) }
     var horizontalSeekOsdNonce by remember { mutableIntStateOf(0) }
 
-    val exoPlayer = remember(stream.streamUrl) {
+    val ramBufferBytes = remember(ramBufferMb) { ramBufferMb.coerceAtLeast(8) * 1024 * 1024 }
+    val exoPlayer = remember(stream.streamUrl, ramBufferBytes) {
         // Strictly RAM-only HTTP streaming via shared OkHttp pool (zero disk cache).
         val httpFactory = OkHttpDataSource.Factory(TriangleStreamingOkHttpClient)
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(context)
-            .setDataSourceFactory(httpFactory)
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = ProgressiveMediaSource.Factory(httpFactory, extractorsFactory)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                3_000,
-                15_000,
-                250,
-                500,
+                5_000,
+                20_000,
+                1_000,
+                1_500,
             )
-            .setTargetBufferBytes(C.LENGTH_UNSET)
+            .setTargetBufferBytes(ramBufferBytes)
             .setBackBuffer(2_000, false)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val renderersFactory = DefaultRenderersFactory(context)
             .forceEnableMediaCodecAsynchronousQueueing()
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
 
         val audioAttributes = AudioAttributes.Builder()
@@ -398,6 +407,29 @@ fun VideoPlayerSheet(
         }
     }
 
+    var hasReachedReady by remember(exoPlayer) { mutableStateOf(false) }
+    var loggedInitialBuffering by remember(exoPlayer) { mutableStateOf(false) }
+
+    fun emitBufferingTelemetry(phase: String?) {
+        val actualPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val details = LinkedHashMap<String, String>().apply {
+            put("infohash", stream.item.infohash)
+            put("state", "BUFFERING")
+            if (phase != null) {
+                put("phase", phase)
+            }
+            put("position_ms", actualPosMs.toString())
+            put("buffered_ms", exoPlayer.bufferedPosition.coerceAtLeast(0L).toString())
+            put("buffer_pct", "${exoPlayer.bufferedPercentage}%")
+        }
+        onTelemetry(
+            "info",
+            "player",
+            "ExoPlayer BUFFERING",
+            details,
+        )
+    }
+
     // Player listener & disposal
     DisposableEffect(exoPlayer, repeatMode, currentQueueIndex, queue) {
         val listener = object : Player.Listener {
@@ -439,41 +471,49 @@ fun VideoPlayerSheet(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                val stateLabel = when (playbackState) {
-                    Player.STATE_BUFFERING -> "BUFFERING"
-                    Player.STATE_READY -> "READY"
-                    Player.STATE_ENDED -> "ENDED"
-                    else -> null
-                }
-                if (stateLabel != null) {
-                    val actualPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val details = LinkedHashMap<String, String>().apply {
-                        put("infohash", stream.item.infohash)
-                        put("state", stateLabel)
-                        put("position_ms", actualPosMs.toString())
-                        put("buffered_ms", exoPlayer.bufferedPosition.coerceAtLeast(0L).toString())
-                        put("buffer_pct", "${exoPlayer.bufferedPercentage}%")
-                        if (playbackState == Player.STATE_READY) {
-                            val seekTarget = pendingSeekTelemetryTargetMs
-                            if (seekTarget != null) {
-                                val nowMs = System.nanoTime() / 1_000_000L
-                                put(
-                                    "seek_latency_ms",
-                                    (nowMs - pendingSeekRequestedAtMs).coerceAtLeast(0L).toString(),
-                                )
-                                put("keyframe_snap_ms", (actualPosMs - seekTarget).toString())
-                                pendingSeekTelemetryTargetMs = null
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        if (!hasReachedReady) {
+                            if (!loggedInitialBuffering) {
+                                loggedInitialBuffering = true
+                                emitBufferingTelemetry("initial")
                             }
+                        } else {
+                            emitBufferingTelemetry(null)
                         }
                     }
-                    onTelemetry(
-                        "info",
-                        "player",
-                        "ExoPlayer $stateLabel",
-                        details,
-                    )
+                    Player.STATE_READY, Player.STATE_ENDED -> {
+                        val stateLabel = if (playbackState == Player.STATE_READY) "READY" else "ENDED"
+                        val actualPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val details = LinkedHashMap<String, String>().apply {
+                            put("infohash", stream.item.infohash)
+                            put("state", stateLabel)
+                            put("position_ms", actualPosMs.toString())
+                            put("buffered_ms", exoPlayer.bufferedPosition.coerceAtLeast(0L).toString())
+                            put("buffer_pct", "${exoPlayer.bufferedPercentage}%")
+                            if (playbackState == Player.STATE_READY) {
+                                val seekTarget = pendingSeekTelemetryTargetMs
+                                if (seekTarget != null) {
+                                    val nowMs = System.nanoTime() / 1_000_000L
+                                    put(
+                                        "seek_latency_ms",
+                                        (nowMs - pendingSeekRequestedAtMs).coerceAtLeast(0L).toString(),
+                                    )
+                                    put("keyframe_snap_ms", (actualPosMs - seekTarget).toString())
+                                    pendingSeekTelemetryTargetMs = null
+                                }
+                            }
+                        }
+                        onTelemetry(
+                            "info",
+                            "player",
+                            "ExoPlayer $stateLabel",
+                            details,
+                        )
+                    }
                 }
                 if (playbackState == Player.STATE_READY) {
+                    hasReachedReady = true
                     playerError = null
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                     if (pendingSeekTargetMs != null && seekDiscontinuitySeen) {
@@ -546,15 +586,23 @@ fun VideoPlayerSheet(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
-                val msg = error.localizedMessage ?: "Playback failed (${error.errorCodeName})"
-                playerError = msg
+                val technicalMsg = error.localizedMessage ?: "Playback failed (${error.errorCodeName})"
+                val userMsg = when (error.errorCode) {
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
+                        "This video codec exceeds your device's hardware decoder limits."
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
+                        "Unsupported video container format on Android."
+                    else -> technicalMsg
+                }
+                playerError = userMsg
                 val isHttpErr = error.errorCodeName.contains("IO_") ||
                     error.errorCodeName.contains("HTTP") ||
                     (error.cause?.javaClass?.name?.contains("Http") == true)
                 onTelemetry(
                     "error",
                     if (isHttpErr) "http" else "player",
-                    "Playback error: $msg",
+                    "Playback error: $technicalMsg",
                     mapOf(
                         "infohash" to stream.item.infohash,
                         "title" to stream.item.title,
@@ -565,6 +613,11 @@ fun VideoPlayerSheet(
             }
         }
         exoPlayer.addListener(listener)
+        if (exoPlayer.playbackState == Player.STATE_BUFFERING && !hasReachedReady && !loggedInitialBuffering) {
+            isBuffering = true
+            loggedInitialBuffering = true
+            emitBufferingTelemetry("initial")
+        }
         onDispose {
             exoPlayer.removeListener(listener)
         }
@@ -573,6 +626,32 @@ fun VideoPlayerSheet(
     DisposableEffect(exoPlayer) {
         onDispose {
             exoPlayer.release()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var pausedByLifecycle by remember { mutableStateOf(false) }
+    DisposableEffect(lifecycleOwner, exoPlayer, playVideoInBackground) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (!playVideoInBackground && exoPlayer.isPlaying) {
+                        pausedByLifecycle = true
+                        exoPlayer.pause()
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (!playVideoInBackground && pausedByLifecycle) {
+                        pausedByLifecycle = false
+                        exoPlayer.play()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -696,6 +775,7 @@ fun VideoPlayerSheet(
     }
 
     fun performSeek(targetMs: Long) {
+        if (playerError != null || durationMs <= 0L) return
         seekRequestId++
         seekDiscontinuitySeen = false
         pendingSeekTargetMs = targetMs
@@ -706,6 +786,7 @@ fun VideoPlayerSheet(
     }
 
     fun seekBy(deltaMs: Long) {
+        if (playerError != null || durationMs <= 0L) return
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         val base = when {
             isScrubbing -> scrubPosMs
@@ -793,8 +874,8 @@ fun VideoPlayerSheet(
                         )
                     }
                 }
-                .pointerInput(isLocked, hudVisible, activeOverlay) {
-                    if (isLocked || hudVisible || activeOverlay != VlcOverlay.NONE) return@pointerInput
+                .pointerInput(isLocked, hudVisible, activeOverlay, playerError) {
+                    if (isLocked || hudVisible || activeOverlay != VlcOverlay.NONE || playerError != null) return@pointerInput
                     val touchSlopPx = with(gestureDensity) { 16.dp.toPx() }
                     val bottomSafeZonePx = with(gestureDensity) { 96.dp.toPx() }
                     awaitEachGesture {
@@ -1276,14 +1357,21 @@ fun VideoPlayerSheet(
                             bufferedMs = bufferedPosMs,
                             durationMs = durationMs,
                             isScrubbing = isScrubbing,
+                            enabled = playerError == null && durationMs > 0L,
                             onScrubStart = { pos ->
+                                if (playerError != null || durationMs <= 0L) return@VlcSeekBar
                                 isScrubbing = true
                                 scrubPosMs = pos
                             },
                             onScrubMove = { pos ->
+                                if (playerError != null || durationMs <= 0L) return@VlcSeekBar
                                 scrubPosMs = pos
                             },
                             onScrubEnd = { pos ->
+                                if (playerError != null || durationMs <= 0L) {
+                                    isScrubbing = false
+                                    return@VlcSeekBar
+                                }
                                 performSeek(pos)
                                 isScrubbing = false
                             },
@@ -1913,6 +2001,7 @@ private fun VlcSeekBar(
     bufferedMs: Long,
     durationMs: Long,
     isScrubbing: Boolean,
+    enabled: Boolean = true,
     onScrubStart: (Long) -> Unit,
     onScrubMove: (Long) -> Unit,
     onScrubEnd: (Long) -> Unit,
@@ -1943,12 +2032,15 @@ private fun VlcSeekBar(
         modifier = modifier
             .fillMaxWidth()
             .height(24.dp)
-            .pointerInput(durationMs) {
+            .alpha(if (enabled) 1f else 0.35f)
+            .pointerInput(durationMs, enabled) {
+                if (!enabled || durationMs <= 0L) return@pointerInput
                 detectTapGestures { offset ->
                     onScrubEnd(xToPosition(offset.x, size.width.toFloat()))
                 }
             }
-            .pointerInput(durationMs) {
+            .pointerInput(durationMs, enabled) {
+                if (!enabled || durationMs <= 0L) return@pointerInput
                 var latestPos = 0L
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->

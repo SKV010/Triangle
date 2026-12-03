@@ -158,9 +158,11 @@ impl AssetLibrary {
     pub fn scan_and_prune(&mut self) {
         let folders = self.folders.clone();
 
-        // Prune records whose files no longer exist on disk or no longer belong to any folder.
+        // Prune records whose files no longer exist on disk, are no longer supported video
+        // containers, or no longer belong to any folder.
         self.assets.retain(|asset_path, _| {
             asset_path.is_file()
+                && is_supported_video_path(asset_path)
                 && folders
                     .iter()
                     .any(|folder| path_belongs_to_folder(asset_path, folder))
@@ -403,6 +405,24 @@ mod tests {
         let active = reloaded.active_asset_paths();
         assert!(active.contains(&vid1));
         assert!(!active.contains(&vid2));
+
+        // Persist a dead-format record (e.g. legacy .rmvb) and verify scan_and_prune drops it.
+        let dead_vid = media_dir.join("legacy.rmvb");
+        fs::write(&dead_vid, b"legacy-rmvb").unwrap();
+        reloaded.assets.insert(
+            dead_vid.clone(),
+            AssetRecord {
+                infohash: Some("deadhash".to_owned()),
+                file_size: 11,
+                modified_unix: 1,
+                title: "legacy".to_owned(),
+                duration_secs: None,
+                excluded: false,
+                tags: vec!["Movies".to_owned()],
+            },
+        );
+        reloaded.scan_and_prune();
+        assert!(!reloaded.assets.contains_key(&dead_vid));
 
         // Restore hidden & delete vid1 on disk -> scan prunes vid1 cleanly.
         assert_eq!(reloaded.restore_hidden_for_folder(&media_dir), 1);

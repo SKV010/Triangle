@@ -26,6 +26,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.util.Size
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.triangle.app.MainActivity
 import com.triangle.app.ffi.FeedEntry
 import com.triangle.app.ffi.MediaItem
@@ -85,6 +86,9 @@ data class TriangleUiState(
     val activeStream: ActiveStream? = null,
     val ramCachedBytes: Long = 0L,
     val ramCapacityBytes: Long = 64L * 1024L * 1024L,
+    val ramBufferMb: Int = 64,
+    val playVideoInBackground: Boolean = false,
+    val runInBackground: Boolean = false,
     val statusMessage: String? = null,
 )
 
@@ -148,12 +152,19 @@ class TriangleService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    private fun isRunInBackgroundEnabled(): Boolean =
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RUN_IN_BG, false)
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         acquireLocks()
         registerWifiCallback()
-        startForegroundCompat()
+        if (isRunInBackgroundEnabled()) {
+            startForegroundCompat()
+        }
+        loadPersistedSettings()
         telemetryForwarder.start()
         serviceScope.launch {
             ensureNodeStartedAndPolling()
@@ -162,14 +173,31 @@ class TriangleService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            stopForegroundCompat()
+            stopService(Intent(this, TriangleBackgroundService::class.java))
             stopSelf()
             return START_NOT_STICKY
+        }
+        val runInBg = isRunInBackgroundEnabled()
+        if (runInBg) {
+            startForegroundCompat()
+        } else {
+            stopForegroundCompat()
         }
         ensureLocksHeld()
         serviceScope.launch {
             ensureNodeStartedAndPolling()
         }
-        return START_STICKY
+        return if (runInBg) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!isRunInBackgroundEnabled()) {
+            stopForegroundCompat()
+            runCatching { stopService(Intent(this, TriangleBackgroundService::class.java)) }
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     private suspend fun ensureNodeStartedAndPolling() {
@@ -223,33 +251,106 @@ class TriangleService : Service() {
         }
     }
 
-    fun updateDeviceName(newName: String) {
-        val trimmed = newName.trim()
-        if (trimmed.isEmpty()) return
+    private fun loadPersistedSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_DEVICE_NAME, trimmed).apply()
-
-        serviceScope.launch {
-            nodeRwLock.write {
-                val oldHandle = nodeHandle
-                nodeHandle = 0L
-                if (oldHandle != 0L) {
-                    runCatching { TriangleNative.nativeShutdown(oldHandle) }
-                }
-            }
-            closeAllFds()
-            peerCatalogGrace.clear()
-            _uiState.update {
-                it.copy(
-                    isRunning = false,
-                    deviceName = trimmed,
-                    localCatalog = emptyList(),
-                    feedEntries = emptyList(),
-                    activeStream = null,
-                )
-            }
-            startNodeInternal()
+        val ramMb = prefs.getInt(KEY_RAM_BUFFER_MB, DEFAULT_RAM_BUFFER_MB).coerceAtLeast(MIN_RAM_BUFFER_MB)
+        val playInBg = prefs.getBoolean(KEY_PLAY_VIDEO_IN_BG, false)
+        val runInBg = prefs.getBoolean(KEY_RUN_IN_BG, false)
+        val savedName = prefs.getString(KEY_DEVICE_NAME, null)?.takeIf { it.isNotBlank() }
+        _uiState.update {
+            it.copy(
+                deviceName = savedName ?: it.deviceName,
+                ramBufferMb = ramMb,
+                ramCapacityBytes = ramMb.toLong() * 1024L * 1024L,
+                playVideoInBackground = playInBg,
+                runInBackground = runInBg,
+            )
         }
+        syncBackgroundService(runInBg)
+    }
+
+    private fun syncBackgroundService(enabled: Boolean) {
+        val bgIntent = Intent(this, TriangleBackgroundService::class.java)
+        val selfIntent = Intent(this, TriangleService::class.java)
+        if (enabled) {
+            runCatching {
+                ContextCompat.startForegroundService(this, selfIntent)
+                startForegroundCompat()
+            }.onFailure { Log.w(TAG, "Unable to promote TriangleService foreground: ${it.message}") }
+            runCatching { ContextCompat.startForegroundService(this, bgIntent) }
+                .onFailure { Log.w(TAG, "Unable to start TriangleBackgroundService: ${it.message}") }
+        } else {
+            stopForegroundCompat()
+            runCatching { stopService(bgIntent) }
+                .onFailure { Log.w(TAG, "Unable to stop TriangleBackgroundService: ${it.message}") }
+            stopSelf()
+        }
+    }
+
+    fun saveSettings(
+        deviceName: String,
+        ramBufferMb: Int,
+        playVideoInBackground: Boolean,
+        runInBackground: Boolean,
+    ) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val trimmedName = deviceName.trim()
+        val effectiveName = if (trimmedName.isNotEmpty()) trimmedName else _uiState.value.deviceName
+        val clampedRamMb = ramBufferMb.coerceAtLeast(MIN_RAM_BUFFER_MB)
+        val prevState = _uiState.value
+        val needsNodeRestart = (effectiveName != prevState.deviceName) || (clampedRamMb != prevState.ramBufferMb)
+
+        prefs.edit()
+            .putString(KEY_DEVICE_NAME, effectiveName)
+            .putInt(KEY_RAM_BUFFER_MB, clampedRamMb)
+            .putBoolean(KEY_PLAY_VIDEO_IN_BG, playVideoInBackground)
+            .putBoolean(KEY_RUN_IN_BG, runInBackground)
+            .apply()
+
+        _uiState.update {
+            it.copy(
+                deviceName = effectiveName,
+                ramBufferMb = clampedRamMb,
+                ramCapacityBytes = clampedRamMb.toLong() * 1024L * 1024L,
+                playVideoInBackground = playVideoInBackground,
+                runInBackground = runInBackground,
+            )
+        }
+
+        syncBackgroundService(runInBackground)
+
+        if (needsNodeRestart) {
+            serviceScope.launch {
+                nodeRwLock.write {
+                    val oldHandle = nodeHandle
+                    nodeHandle = 0L
+                    if (oldHandle != 0L) {
+                        runCatching { TriangleNative.nativeShutdown(oldHandle) }
+                    }
+                }
+                closeAllFds()
+                peerCatalogGrace.clear()
+                _uiState.update {
+                    it.copy(
+                        isRunning = false,
+                        localCatalog = emptyList(),
+                        feedEntries = emptyList(),
+                        activeStream = null,
+                    )
+                }
+                startNodeInternal()
+            }
+        }
+    }
+
+    fun updateDeviceName(newName: String) {
+        val current = _uiState.value
+        saveSettings(
+            deviceName = newName,
+            ramBufferMb = current.ramBufferMb,
+            playVideoInBackground = current.playVideoInBackground,
+            runInBackground = current.runInBackground,
+        )
     }
 
     fun selectPeerFilter(peerNodeId: String?) {
@@ -377,13 +478,27 @@ class TriangleService : Service() {
                 durationSecs = durationMs / 1000L
             }
             if (rawFrame == null) {
-                rawFrame = retriever.getFrameAtTime(
-                    1_000_000L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                ) ?: retriever.getFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                )
+                rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        1_000_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        480,
+                        270,
+                    ) ?: retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        480,
+                        270,
+                    )
+                } else {
+                    retriever.getFrameAtTime(
+                        1_000_000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    ) ?: retriever.getFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    )
+                }
             }
             val jpegBytes = rawFrame?.let { frame ->
                 scaled = centerCropAndScale(frame, THUMB_WIDTH, THUMB_HEIGHT)
@@ -571,13 +686,177 @@ class TriangleService : Service() {
     suspend fun fetchPeerThumbnail(peerNodeId: String, infohash: String): ByteArray? =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             peerThumbFetchSemaphore.withPermit {
-                withNodeRead { handle ->
+                val peer = _uiState.value.peers.firstOrNull { it.nodeId == peerNodeId }
+                if (peer != null) {
+                    val direct = fetchPeerThumbnailDirectHttp(peer.host, peer.catalogPort, infohash)
+                    if (direct != null) {
+                        direct.second?.let { dur ->
+                            updateFeedEntryDuration(peerNodeId, infohash, dur)
+                        }
+                        return@withContext direct.first
+                    }
+                }
+
+                val nativeBytes = withNodeRead { handle ->
                     runCatching {
                         TriangleNative.nativeFetchPeerThumbnail(handle, peerNodeId, infohash)
                     }.getOrNull()
                 }
+                if (nativeBytes != null && nativeBytes.isNotEmpty()) {
+                    return@withContext nativeBytes
+                }
+
+                if (peer != null) {
+                    val (fallbackBytes, fallbackDuration) =
+                        extractRemoteVideoThumbnailAndDuration(peer.host, peer.catalogPort, infohash)
+                    if (fallbackDuration != null && fallbackDuration > 0L) {
+                        updateFeedEntryDuration(peerNodeId, infohash, fallbackDuration)
+                    }
+                    if (fallbackBytes != null && fallbackBytes.isNotEmpty()) {
+                        return@withContext fallbackBytes
+                    }
+                }
+
+                telemetryForwarder.record(
+                    "warn",
+                    "thumb",
+                    "Failed to fetch or extract peer thumbnail",
+                    mapOf(
+                        "peer_node_id" to peerNodeId,
+                        "infohash" to infohash,
+                        "host" to (peer?.host ?: ""),
+                    ),
+                )
+                null
             }
         }
+
+    private fun updateFeedEntryDuration(peerNodeId: String, infohash: String, durationSecs: Long) {
+        if (durationSecs <= 0L) return
+        _uiState.update { current ->
+            var changed = false
+            val updatedFeed = current.feedEntries.map { entry ->
+                if (
+                    entry.peerNodeId == peerNodeId &&
+                    entry.item.infohash.equals(infohash, ignoreCase = true) &&
+                    (entry.item.durationSecs == null || entry.item.durationSecs <= 0L)
+                ) {
+                    changed = true
+                    entry.copy(item = entry.item.copy(durationSecs = durationSecs))
+                } else {
+                    entry
+                }
+            }
+            if (changed) current.copy(feedEntries = updatedFeed) else current
+        }
+    }
+
+    private fun fetchPeerThumbnailDirectHttp(
+        host: String,
+        port: Int,
+        infohash: String,
+    ): Pair<ByteArray, Long?>? {
+        if (host.isBlank() || port <= 0) return null
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val cleanHash = infohash.trim().lowercase()
+        if (cleanHash.isEmpty()) return null
+        val encodedHash = java.net.URLEncoder.encode(cleanHash, "UTF-8")
+        val url = java.net.URL("http://$formattedHost:$port/thumb/$encodedHash")
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                useCaches = false
+            }
+            if (conn.responseCode == java.net.HttpURLConnection.HTTP_OK) {
+                val headerDur = conn.getHeaderField("X-Duration-Secs")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                val bytes = conn.inputStream.use { it.readBytes() }.takeIf { it.isNotEmpty() }
+                bytes?.let { it to headerDur }
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Direct /thumb fetch failed for $formattedHost:$port/$cleanHash: ${e.message}")
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun extractRemoteVideoThumbnailAndDuration(
+        host: String,
+        port: Int,
+        infohash: String,
+    ): Pair<ByteArray?, Long?> {
+        if (host.isBlank() || port <= 0) return Pair(null, null)
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val cleanHash = infohash.trim().lowercase()
+        if (cleanHash.isEmpty()) return Pair(null, null)
+        val encodedHash = java.net.URLEncoder.encode(cleanHash, "UTF-8")
+        val rawUrl = "http://$formattedHost:$port/raw/$encodedHash"
+
+        var retriever: MediaMetadataRetriever? = null
+        var rawFrame: Bitmap? = null
+        var scaled: Bitmap? = null
+        var durationSecs: Long? = null
+        return try {
+            retriever = MediaMetadataRetriever()
+            retriever.setDataSource(rawUrl, emptyMap())
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            if (durationMs != null && durationMs >= 1000L) {
+                durationSecs = durationMs / 1000L
+            }
+            rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    1_000_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    480,
+                    270,
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    480,
+                    270,
+                )
+            } else {
+                retriever.getFrameAtTime(
+                    1_000_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                ) ?: retriever.getFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                )
+            }
+            val jpegBytes = rawFrame?.let { frame ->
+                scaled = centerCropAndScale(frame, THUMB_WIDTH, THUMB_HEIGHT)
+                val out = ByteArrayOutputStream()
+                if (scaled!!.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, out)) {
+                    out.toByteArray()
+                } else {
+                    null
+                }
+            }
+            Pair(jpegBytes, durationSecs)
+        } catch (e: Exception) {
+            Log.d(TAG, "Remote MediaMetadataRetriever fallback failed for $rawUrl: ${e.message}")
+            Pair(null, durationSecs)
+        } finally {
+            if (scaled != null && scaled !== rawFrame && !scaled!!.isRecycled) {
+                scaled!!.recycle()
+            }
+            if (rawFrame != null && !rawFrame.isRecycled) {
+                rawFrame.recycle()
+            }
+            runCatching { retriever?.release() }
+        }
+    }
 
     private fun startNodeInternal() {
         nodeRwLock.write {
@@ -591,10 +870,14 @@ class TriangleService : Service() {
                 ?: Build.MODEL.ifBlank { "Android Node" }.also {
                     prefs.edit().putString(KEY_DEVICE_NAME, it).apply()
                 }
+            val ramBufferMb = prefs.getInt(KEY_RAM_BUFFER_MB, DEFAULT_RAM_BUFFER_MB)
+                .coerceAtLeast(MIN_RAM_BUFFER_MB)
+            val ramCapacityBytes = ramBufferMb.toLong() * 1024L * 1024L
 
             val config = NodeConfigDto(
                 nodeId = nodeId,
                 deviceName = deviceName,
+                maxRamBufferBytes = ramCapacityBytes,
                 sharingEnabled = _uiState.value.sharingEnabled,
             )
 
@@ -619,6 +902,8 @@ class TriangleService : Service() {
                         nodeInfo = info,
                         deviceName = info.deviceName,
                         sharingEnabled = info.sharingEnabled,
+                        ramBufferMb = ramBufferMb,
+                        ramCapacityBytes = ramCapacityBytes,
                         statusMessage = null,
                     )
                 }
@@ -1027,6 +1312,15 @@ class TriangleService : Service() {
         }
     }
 
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+    }
+
     companion object {
         private const val TAG = "TriangleService"
         private const val CHANNEL_ID = "triangle_mesh_channel"
@@ -1034,6 +1328,11 @@ class TriangleService : Service() {
         private const val PREFS_NAME = "triangle_prefs"
         private const val KEY_NODE_ID = "node_id"
         private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_RAM_BUFFER_MB = "ram_buffer_mb"
+        private const val KEY_PLAY_VIDEO_IN_BG = "play_video_in_background"
+        private const val KEY_RUN_IN_BG = "run_in_background"
+        private const val DEFAULT_RAM_BUFFER_MB = 64
+        private const val MIN_RAM_BUFFER_MB = 8
         private const val THUMB_WIDTH = 240
         private const val THUMB_HEIGHT = 135
         private const val THUMB_JPEG_QUALITY = 75

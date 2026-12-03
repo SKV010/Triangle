@@ -679,7 +679,7 @@ impl TriangleNode {
         self.swarm.total_ram_usage_bytes()
     }
 
-    /// Gracefully shuts down mDNS, HTTP servers, and the BitTorrent session within a 150ms budget.
+    /// Gracefully shuts down mDNS, HTTP servers, and the BitTorrent session within a 500ms budget.
     pub async fn shutdown(&self) -> Result<(), TriangleError> {
         tracing::info!(
             subsystem = "system",
@@ -697,7 +697,7 @@ impl TriangleNode {
         };
 
         if tokio::time::timeout(
-            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(500),
             async {
                 tokio::join!(discovery_fut, catalog_fut, bridge_fut, swarm_fut);
             },
@@ -705,7 +705,7 @@ impl TriangleNode {
         .await
         .is_err()
         {
-            tracing::warn!("TriangleNode::shutdown exceeded 150ms graceful budget; continuing exit");
+            tracing::warn!("TriangleNode::shutdown exceeded 500ms graceful budget; continuing exit");
         }
         Ok(())
     }
@@ -1172,14 +1172,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_enforces_video_only_validation_and_vlc_containers() {
+    async fn node_enforces_video_only_validation_and_cross_client_containers() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let png_path = temp_dir.path().join("photo.png");
         let rmvb_path = temp_dir.path().join("movie.RMVB");
-        let iso_path = temp_dir.path().join("disc.iso");
+        let mkv_path = temp_dir.path().join("movie.MKV");
+        let ts_path = temp_dir.path().join("broadcast.TS");
         tokio::fs::write(&png_path, b"not-a-video").await.unwrap();
-        tokio::fs::write(&rmvb_path, vec![0xAA; 64 * 1024]).await.unwrap();
-        tokio::fs::write(&iso_path, vec![0xBB; 64 * 1024]).await.unwrap();
+        tokio::fs::write(&rmvb_path, vec![0x99; 4 * 1024]).await.unwrap();
+        tokio::fs::write(&mkv_path, vec![0xAA; 64 * 1024]).await.unwrap();
+        tokio::fs::write(&ts_path, vec![0xBB; 64 * 1024]).await.unwrap();
 
         let node = TriangleNode::start(NodeConfig {
             device_name: "ValidationNode".to_owned(),
@@ -1199,27 +1201,37 @@ mod tests {
             .await;
         assert!(img_res.is_err(), "images must be rejected");
 
-        let rmvb_item = node
+        let rmvb_res = node
             .share_local_file(
                 rmvb_path.to_string_lossy().into_owned(),
                 None,
                 MediaType::Video,
                 None,
             )
-            .await
-            .expect("rmvb should be accepted");
-        assert_eq!(rmvb_item.mime_type, "application/vnd.rn-realmedia");
+            .await;
+        assert!(rmvb_res.is_err(), "pruned dead format rmvb must be rejected");
 
-        let iso_item = node
+        let mkv_item = node
             .share_local_file(
-                iso_path.to_string_lossy().into_owned(),
+                mkv_path.to_string_lossy().into_owned(),
                 None,
                 MediaType::Video,
                 None,
             )
             .await
-            .expect("iso should be accepted");
-        assert_eq!(iso_item.mime_type, "application/x-iso9660-image");
+            .expect("mkv should be accepted");
+        assert_eq!(mkv_item.mime_type, "video/x-matroska");
+
+        let ts_item = node
+            .share_local_file(
+                ts_path.to_string_lossy().into_owned(),
+                None,
+                MediaType::Video,
+                None,
+            )
+            .await
+            .expect("ts should be accepted");
+        assert_eq!(ts_item.mime_type, "video/mp2t");
 
         let bad_stream = node
             .prepare_stream_with_peers(

@@ -202,6 +202,74 @@ impl SubtitleTrack {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub id: i64,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<String>,
+    pub selected: bool,
+}
+
+impl AudioTrack {
+    pub fn display_label(&self) -> String {
+        let title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lang_code = self
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("und"));
+        let lang_name = lang_code.map(human_language_name);
+
+        let primary = match (title, lang_name, lang_code) {
+            (Some(t), Some(ln), Some(lc)) => {
+                let lower_t = t.to_ascii_lowercase();
+                if lower_t.contains(&ln.to_ascii_lowercase())
+                    || lower_t.contains(&lc.to_ascii_lowercase())
+                {
+                    t.to_owned()
+                } else {
+                    format!("{ln} ({t})")
+                }
+            }
+            (Some(t), _, _) => t.to_owned(),
+            (None, Some(ln), _) => ln,
+            (None, None, Some(lc)) => lc.to_ascii_uppercase(),
+            (None, None, None) => format!("Track {}", self.id),
+        };
+
+        let codec_part = self
+            .codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let chan_part = self
+            .channels
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let tech = match (codec_part, chan_part) {
+            (Some(c), Some(ch)) => Some(format!("{c} {ch}")),
+            (Some(c), None) => Some(c),
+            (None, Some(ch)) => Some(ch),
+            (None, None) => None,
+        };
+
+        match tech {
+            Some(t) => format!("{primary} · {t}"),
+            None => primary,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct MpvTrackJson {
     id: i64,
@@ -209,6 +277,11 @@ struct MpvTrackJson {
     track_type: String,
     title: Option<String>,
     lang: Option<String>,
+    codec: Option<String>,
+    #[serde(rename = "demux-channel-count")]
+    demux_channel_count: Option<u32>,
+    #[serde(rename = "demux-channels")]
+    demux_channels: Option<String>,
     #[serde(default)]
     selected: bool,
 }
@@ -271,6 +344,8 @@ pub struct VideoPlayer {
     subtitle_tracks: Vec<SubtitleTrack>,
     active_sid: Option<i64>,
     last_subtitle_sid: Option<i64>,
+    audio_tracks: Vec<AudioTrack>,
+    active_aid: Option<i64>,
     active_resolution: ResolutionPreset,
     preferred_default_resolution: ResolutionPreset,
     default_resolution_applied: bool,
@@ -380,6 +455,8 @@ impl VideoPlayer {
             subtitle_tracks: Vec::new(),
             active_sid: None,
             last_subtitle_sid: None,
+            audio_tracks: Vec::new(),
+            active_aid: None,
             active_resolution: ResolutionPreset::Original,
             preferred_default_resolution,
             default_resolution_applied: false,
@@ -526,6 +603,7 @@ impl VideoPlayer {
             // instead of closing the file, so MPV_EVENT_END_FILE never fires on natural EOF.
             // Observing `eof-reached` alongside MPV_EVENT_END_FILE ensures Autoplay always triggers.
             let _ = lib.observe_property(handle, 14, "eof-reached", MPV_FORMAT_FLAG);
+            let _ = lib.observe_property(handle, 15, "aid", MPV_FORMAT_STRING);
 
             let render_ctx = match lib.create_opengl_render_context(handle) {
                 Ok(ctx) => ctx,
@@ -586,6 +664,8 @@ impl VideoPlayer {
         self.subtitle_tracks.clear();
         self.active_sid = None;
         self.last_subtitle_sid = None;
+        self.audio_tracks.clear();
+        self.active_aid = None;
         self.active_resolution = ResolutionPreset::Original;
         self.default_resolution_applied = false;
         self.native_video_width = None;
@@ -669,6 +749,8 @@ impl VideoPlayer {
         self.subtitle_tracks.clear();
         self.active_sid = None;
         self.last_subtitle_sid = None;
+        self.audio_tracks.clear();
+        self.active_aid = None;
         self.active_resolution = ResolutionPreset::Original;
         self.default_resolution_applied = false;
         self.native_video_width = None;
@@ -832,6 +914,16 @@ impl VideoPlayer {
                                         }
                                     }
                                 }
+                                ("aid", MPV_FORMAT_STRING) => {
+                                    let c_str_ptr = *prop.data.cast::<*const c_char>();
+                                    if !c_str_ptr.is_null() {
+                                        let aid_str = CStr::from_ptr(c_str_ptr).to_string_lossy();
+                                        self.active_aid = aid_str.trim().parse::<i64>().ok();
+                                        for track in &mut self.audio_tracks {
+                                            track.selected = Some(track.id) == self.active_aid;
+                                        }
+                                    }
+                                }
                                 ("video-params/h", MPV_FORMAT_INT64)
                                     if !self.awaiting_load_ack =>
                                 {
@@ -906,6 +998,14 @@ impl VideoPlayer {
                     if selected.is_some() {
                         self.active_sid = selected;
                     }
+                    let (audio_tracks, selected_aid) = parse_audio_tracks(&raw_json);
+                    self.audio_tracks = audio_tracks;
+                    if selected_aid.is_some() {
+                        self.active_aid = selected_aid;
+                    } else if self.active_aid.is_none() && self.audio_tracks.len() == 1 {
+                        self.active_aid = Some(self.audio_tracks[0].id);
+                        self.audio_tracks[0].selected = true;
+                    }
                 }
             }
         }
@@ -939,6 +1039,41 @@ impl VideoPlayer {
                 );
             }
         }
+    }
+
+    fn select_audio_track(&mut self, aid: i64) {
+        if self.active_aid == Some(aid) {
+            return;
+        }
+        self.active_aid = Some(aid);
+        let mut label = format!("Track {aid}");
+        let mut language = String::new();
+        let mut codec = String::new();
+        for track in &mut self.audio_tracks {
+            track.selected = track.id == aid;
+            if track.selected {
+                label = track.display_label();
+                language = track.lang.clone().unwrap_or_default();
+                codec = track.codec.clone().unwrap_or_default();
+            }
+        }
+        if let Some(state_arc) = &self.gl_state
+            && let Ok(state) = state_arc.lock()
+        {
+            let val = aid.to_string();
+            unsafe {
+                let _ = state
+                    .lib
+                    .set_property_string_async(state.handle, 0, "aid", &val);
+            }
+        }
+        tracing::debug!(
+            track_id = aid,
+            label = %label,
+            language = %language,
+            codec = %codec,
+            "Audio track changed"
+        );
     }
 
     fn select_subtitle(&mut self, sid: Option<i64>) {
@@ -2254,10 +2389,13 @@ impl VideoPlayer {
                 let available_res = self.available_resolutions();
                 let current_res = self.active_resolution;
                 let current_speed = self.speed;
+                let audio_tracks = self.audio_tracks.clone();
+                let active_aid = self.active_aid;
                 let loop_on = self.loop_enabled;
                 let autoplay_on = self.autoplay_enabled;
                 let mut picked_res: Option<ResolutionPreset> = None;
                 let mut picked_speed: Option<f64> = None;
+                let mut picked_audio: Option<i64> = None;
                 let mut toggle_loop = false;
                 let mut toggle_autoplay = false;
                 egui::Popup::menu(&set_resp)
@@ -2269,6 +2407,7 @@ impl VideoPlayer {
                     .show(|ui| {
                         ui.multiply_opacity(set_anim);
                         *interacting = true;
+                        ui.style_mut().interaction.selectable_labels = false;
                         ui.set_min_width(258.0);
                         ui.set_max_width(258.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -2293,6 +2432,33 @@ impl VideoPlayer {
 
                         draw_nf_popover_divider(ui);
 
+                        draw_nf_popover_section_header(ui, "AUDIO");
+                        ui.add_space(4.0);
+                        if audio_tracks.is_empty() {
+                            nf_muted_menu_row(ui, "No audio tracks");
+                        } else {
+                            let single_track = audio_tracks.len() == 1;
+                            egui::ScrollArea::vertical()
+                                .id_salt("nf_audio_scroll")
+                                .max_height(152.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for track in &audio_tracks {
+                                        let selected = Some(track.id) == active_aid
+                                            || (active_aid.is_none()
+                                                && (track.selected || single_track));
+                                        if nf_menu_row(ui, &track.display_label(), selected, true)
+                                            .clicked()
+                                        {
+                                            picked_audio = Some(track.id);
+                                        }
+                                    }
+                                });
+                        }
+
+                        draw_nf_popover_divider(ui);
+
                         if nf_settings_toggle_row(ui, "Loop Video", "loop_toggle", loop_on) {
                             toggle_loop = true;
                         }
@@ -2306,6 +2472,9 @@ impl VideoPlayer {
                 }
                 if let Some(s) = picked_speed {
                     self.set_speed(s);
+                }
+                if let Some(aid) = picked_audio {
+                    self.select_audio_track(aid);
                 }
                 if toggle_loop {
                     self.toggle_loop();
@@ -2594,11 +2763,14 @@ fn draw_nf_popover_title(ui: &mut egui::Ui, title: &str) {
 }
 
 fn draw_nf_popover_section_header(ui: &mut egui::Ui, label: &str) {
-    ui.label(
-        egui::RichText::new(label)
-            .size(11.0)
-            .strong()
-            .color(egui::Color32::from_rgb(0x9A, 0x9A, 0x9A)),
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(label)
+                .size(11.0)
+                .strong()
+                .color(egui::Color32::from_rgb(0x9A, 0x9A, 0x9A)),
+        )
+        .selectable(false),
     );
 }
 
@@ -2713,6 +2885,20 @@ fn nf_menu_row(
         text_col,
     );
     resp
+}
+
+fn nf_muted_menu_row(ui: &mut egui::Ui, label: &str) {
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::hover());
+    paint_truncated_text(
+        ui,
+        label,
+        rect.left() + 10.0,
+        rect.center().y,
+        rect.width() - 18.0,
+        13.0,
+        egui::Color32::from_rgb(0x7A, 0x7A, 0x7A),
+    );
 }
 
 fn nf_settings_toggle_row(ui: &mut egui::Ui, label: &str, id_salt: &str, on: bool) -> bool {
@@ -4031,6 +4217,94 @@ fn draw_nf_close_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32) {
     );
 }
 
+fn human_language_name(code: &str) -> String {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" => "English".to_owned(),
+        "hi" | "hin" => "Hindi".to_owned(),
+        "ja" | "jpn" => "Japanese".to_owned(),
+        "es" | "spa" => "Spanish".to_owned(),
+        "fr" | "fra" | "fre" => "French".to_owned(),
+        "de" | "deu" | "ger" => "German".to_owned(),
+        "it" | "ita" => "Italian".to_owned(),
+        "pt" | "por" => "Portuguese".to_owned(),
+        "ru" | "rus" => "Russian".to_owned(),
+        "ko" | "kor" => "Korean".to_owned(),
+        "zh" | "zho" | "chi" => "Chinese".to_owned(),
+        "ar" | "ara" => "Arabic".to_owned(),
+        "ta" | "tam" => "Tamil".to_owned(),
+        "te" | "tel" => "Telugu".to_owned(),
+        "ml" | "mal" => "Malayalam".to_owned(),
+        "kn" | "kan" => "Kannada".to_owned(),
+        "bn" | "ben" => "Bengali".to_owned(),
+        "mr" | "mar" => "Marathi".to_owned(),
+        "pa" | "pan" => "Punjabi".to_owned(),
+        "tr" | "tur" => "Turkish".to_owned(),
+        "pl" | "pol" => "Polish".to_owned(),
+        "nl" | "nld" | "dut" => "Dutch".to_owned(),
+        "sv" | "swe" => "Swedish".to_owned(),
+        "uk" | "ukr" => "Ukrainian".to_owned(),
+        "vi" | "vie" => "Vietnamese".to_owned(),
+        "th" | "tha" => "Thai".to_owned(),
+        "id" | "ind" => "Indonesian".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn format_audio_channels(channels: Option<&str>, count: Option<u32>) -> Option<String> {
+    if let Some(raw) = channels.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower == "mono" {
+            return Some("1.0".to_owned());
+        }
+        if lower == "stereo" {
+            return Some("2.0".to_owned());
+        }
+        if lower == "quad" {
+            return Some("4.0".to_owned());
+        }
+        if let Some(stripped) = lower.split('(').next().map(str::trim)
+            && !stripped.is_empty()
+        {
+            return Some(stripped.to_owned());
+        }
+    }
+    count.map(|c| match c {
+        1 => "1.0".to_owned(),
+        2 => "2.0".to_owned(),
+        6 => "5.1".to_owned(),
+        8 => "7.1".to_owned(),
+        n => format!("{n}ch"),
+    })
+}
+
+fn parse_audio_tracks(raw_json: &str) -> (Vec<AudioTrack>, Option<i64>) {
+    let Ok(entries) = serde_json::from_str::<Vec<MpvTrackJson>>(raw_json) else {
+        return (Vec::new(), None);
+    };
+    let mut tracks = Vec::new();
+    let mut selected_id = None;
+    for entry in entries {
+        if entry.track_type == "audio" {
+            if entry.selected {
+                selected_id = Some(entry.id);
+            }
+            let channels = format_audio_channels(
+                entry.demux_channels.as_deref(),
+                entry.demux_channel_count,
+            );
+            tracks.push(AudioTrack {
+                id: entry.id,
+                title: entry.title,
+                lang: entry.lang,
+                codec: entry.codec,
+                channels,
+                selected: entry.selected,
+            });
+        }
+    }
+    (tracks, selected_id)
+}
+
 fn parse_subtitle_tracks(raw_json: &str) -> (Vec<SubtitleTrack>, Option<i64>) {
     let Ok(entries) = serde_json::from_str::<Vec<MpvTrackJson>>(raw_json) else {
         return (Vec::new(), None);
@@ -4567,5 +4841,62 @@ mod tests {
         player.subtitle_tracks.retain(|t| t.id != 2);
         player.toggle_subtitles();
         assert_eq!(player.active_sid, Some(1));
+    }
+
+    #[test]
+    fn parses_audio_tracks_and_formats_labels() {
+        let json = r#"[
+            {"id":1,"type":"video","selected":true},
+            {"id":1,"type":"audio","lang":"eng","codec":"eac3","demux-channels":"5.1(side)","demux-channel-count":6,"selected":true},
+            {"id":2,"type":"audio","lang":"hin","codec":"aac","demux-channels":"stereo","demux-channel-count":2,"selected":false},
+            {"id":3,"type":"audio","title":"Director Commentary","lang":"eng","codec":"ac3","demux-channel-count":2,"selected":false},
+            {"id":4,"type":"audio","selected":false}
+        ]"#;
+        let (tracks, selected) = parse_audio_tracks(json);
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(selected, Some(1));
+        assert_eq!(tracks[0].display_label(), "English · EAC3 5.1");
+        assert!(tracks[0].selected);
+        assert_eq!(tracks[1].display_label(), "Hindi · AAC 2.0");
+        assert_eq!(
+            tracks[2].display_label(),
+            "English (Director Commentary) · AC3 2.0"
+        );
+        assert_eq!(tracks[3].display_label(), "Track 4");
+    }
+
+    #[test]
+    fn select_audio_track_updates_active_aid_and_selection_without_resetting_state() {
+        let mut player = VideoPlayer::new(Path::new("."), &egui::Context::default(), "auto");
+        player.speed = 1.5;
+        player.loop_enabled = true;
+        player.active_sid = Some(2);
+        player.audio_tracks = vec![
+            AudioTrack {
+                id: 1,
+                title: None,
+                lang: Some("eng".to_owned()),
+                codec: Some("eac3".to_owned()),
+                channels: Some("5.1".to_owned()),
+                selected: true,
+            },
+            AudioTrack {
+                id: 2,
+                title: None,
+                lang: Some("hin".to_owned()),
+                codec: Some("aac".to_owned()),
+                channels: Some("2.0".to_owned()),
+                selected: false,
+            },
+        ];
+        player.active_aid = Some(1);
+
+        player.select_audio_track(2);
+        assert_eq!(player.active_aid, Some(2));
+        assert!(!player.audio_tracks[0].selected);
+        assert!(player.audio_tracks[1].selected);
+        assert_eq!(player.speed, 1.5);
+        assert!(player.loop_enabled);
+        assert_eq!(player.active_sid, Some(2));
     }
 }

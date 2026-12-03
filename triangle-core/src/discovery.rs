@@ -85,6 +85,16 @@ impl PeerRegistry {
     }
 
     fn upsert_with_role(&self, peer: PeerInfo, now: Instant, source: &str, is_hq: bool) {
+        if peer.host.parse::<IpAddr>().is_ok_and(is_apipa_link_local) {
+            trace!(
+                subsystem = "peer",
+                source,
+                peer_node_id = %peer.node_id,
+                peer_ip = %peer.host,
+                "ignoring APIPA link-local peer address"
+            );
+            return;
+        }
         let peer_node_id = peer.node_id.clone();
         if is_hq && let Ok(mut hq_guard) = self.hq_peers.write() {
             hq_guard.insert(peer_node_id.clone());
@@ -388,10 +398,19 @@ fn build_presence_beacon_payload(
     build_presence_beacon_payload_with_role(node_id, device_name, catalog_port, bt_port, false)
 }
 
+fn is_apipa_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.is_link_local())
+}
+
 fn parse_beacon_datagram(bytes: &[u8], src_ip: IpAddr, own_node_id: &str) -> Option<(PeerInfo, bool)> {
     let beacon: PresenceBeacon = serde_json::from_slice(bytes).ok()?;
     let node_id = beacon.node_id.trim();
-    if node_id.is_empty() || node_id == own_node_id || beacon.catalog_port == 0 || src_ip.is_unspecified() {
+    if node_id.is_empty()
+        || node_id == own_node_id
+        || beacon.catalog_port == 0
+        || src_ip.is_unspecified()
+        || is_apipa_link_local(src_ip)
+    {
         return None;
     }
 
@@ -1165,7 +1184,7 @@ fn select_lan_ip(resolved: &ResolvedService) -> Option<String> {
         .get_addresses()
         .iter()
         .map(|s| s.to_ip_addr())
-        .filter(|ip| !ip.is_unspecified())
+        .filter(|ip| !ip.is_unspecified() && !is_apipa_link_local(*ip))
         .min_by_key(|ip| ip_address_tier(*ip))
         .map(|ip| ip.to_string())
 }
@@ -1547,5 +1566,50 @@ mod tests {
 
         svc.evict_recently_removed("peer-123");
         let _ = svc.shutdown();
+    }
+
+    #[test]
+    fn ignores_apipa_link_local_in_beacon_and_registry_upsert() {
+        let payload = build_presence_beacon_payload("peer-apipa", "Phone", 45126, Some(49126));
+        let apipa_ip = IpAddr::V4(Ipv4Addr::new(169, 254, 225, 73));
+        assert!(parse_beacon_datagram(&payload, apipa_ip, "own-node").is_none());
+
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(10, 66, 38, 158));
+        let (lan_peer, _) =
+            parse_beacon_datagram(&payload, lan_ip, "own-node").expect("LAN IP should be accepted");
+        assert_eq!(lan_peer.host, "10.66.38.158");
+
+        let registry = PeerRegistry::new();
+        let t0 = Instant::now();
+        registry.upsert(
+            PeerInfo {
+                node_id: "peer-apipa".to_owned(),
+                device_name: "Phone".to_owned(),
+                host: "169.254.225.73".to_owned(),
+                catalog_port: 45126,
+                bt_port: Some(49126),
+                last_seen_epoch_ms: 1000,
+            },
+            t0,
+            "mdns",
+        );
+        assert!(registry.peers.read().expect("peers lock").is_empty());
+
+        registry.upsert(lan_peer, t0, "udp-beacon");
+        registry.upsert(
+            PeerInfo {
+                node_id: "peer-apipa".to_owned(),
+                device_name: "Phone".to_owned(),
+                host: "169.254.225.73".to_owned(),
+                catalog_port: 45126,
+                bt_port: Some(49126),
+                last_seen_epoch_ms: 40_000,
+            },
+            t0 + Duration::from_secs(35),
+            "mdns",
+        );
+        let peers = registry.peers.read().expect("peers lock");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers["peer-apipa"].host, "10.66.38.158");
     }
 }

@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.triangle.app.service.TriangleBackgroundService
 import com.triangle.app.service.TriangleService
 import com.triangle.app.service.TriangleUiState
 import com.triangle.app.ui.TriangleScreen
@@ -74,7 +75,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val serviceIntent = Intent(this, TriangleService::class.java)
-        ContextCompat.startForegroundService(this, serviceIntent)
+        if (isRunInBackgroundEnabled()) {
+            ContextCompat.startForegroundService(this, serviceIntent)
+        }
         bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
 
         setContent {
@@ -91,6 +94,9 @@ class MainActivity : ComponentActivity() {
                     state = uiState,
                     onToggleSharing = { svc?.setSharingEnabled(it) },
                     onUpdateDeviceName = { svc?.updateDeviceName(it) },
+                    onSaveSettings = { name, ramMb, playInBg, runInBg ->
+                        svc?.saveSettings(name, ramMb, playInBg, runInBg)
+                    },
                     onSelectPeer = { svc?.selectPeerFilter(it) },
                     onAddFilesClick = {
                         safPickerLauncher.launch(arrayOf("video/*"))
@@ -116,8 +122,16 @@ class MainActivity : ComponentActivity() {
             unbindService(connection)
             isBound = false
         }
+        if (isFinishing && !isChangingConfigurations && !isRunInBackgroundEnabled()) {
+            runCatching { stopService(Intent(this, TriangleBackgroundService::class.java)) }
+            runCatching { stopService(Intent(this, TriangleService::class.java)) }
+        }
         super.onDestroy()
     }
+
+    private fun isRunInBackgroundEnabled(): Boolean =
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RUN_IN_BG, false)
 
     private fun requestStartupPermissionsAndExemptions() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -163,5 +177,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val PREFS_NAME = "triangle_prefs"
         private const val KEY_BATTERY_OPT_PROMPTED = "battery_opt_prompted"
+        private const val KEY_RUN_IN_BG = "run_in_background"
     }
 }
