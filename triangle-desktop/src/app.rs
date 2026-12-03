@@ -2803,25 +2803,33 @@ impl TriangleApp {
                                         ));
                                     }
 
-                                    // Recursive toggle
-                                    let (rec_fg, rec_bg, rec_hover, rec_border, rec_border_hover) =
-                                        if folder.recursive {
+                                    let toggle_colors = |active: bool| {
+                                        if active {
                                             (
-                                                egui::Color32::from_rgb(0x0F, 0x0F, 0x0F),
                                                 egui::Color32::WHITE,
-                                                egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
-                                                egui::Color32::WHITE,
-                                                egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
+                                                egui::Color32::from_rgb(0x28, 0x28, 0x28),
+                                                egui::Color32::from_rgb(0x32, 0x32, 0x32),
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 56,
+                                                ),
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 90,
+                                                ),
                                             )
                                         } else {
                                             (
-                                                egui::Color32::from_rgb(0x9A, 0x9A, 0x9A),
-                                                egui::Color32::from_rgb(0x1E, 0x1E, 0x1E),
+                                                egui::Color32::from_rgb(0x8E, 0x8E, 0x8E),
+                                                egui::Color32::from_rgb(0x16, 0x16, 0x16),
+                                                egui::Color32::from_rgb(0x20, 0x20, 0x20),
                                                 egui::Color32::from_rgb(0x28, 0x28, 0x28),
-                                                egui::Color32::from_rgb(0x2E, 0x2E, 0x2E),
-                                                egui::Color32::from_rgb(0x46, 0x46, 0x46),
+                                                egui::Color32::from_rgb(0x3E, 0x3E, 0x3E),
                                             )
-                                        };
+                                        }
+                                    };
+
+                                    // Recursive toggle
+                                    let (rec_fg, rec_bg, rec_hover, rec_border, rec_border_hover) =
+                                        toggle_colors(folder.recursive);
                                     if draw_library_button(
                                         ui,
                                         "Recursive",
@@ -2852,23 +2860,7 @@ impl TriangleApp {
 
                                     // Enabled toggle
                                     let (en_fg, en_bg, en_hover, en_border, en_border_hover) =
-                                        if folder.enabled {
-                                            (
-                                                egui::Color32::from_rgb(0x0F, 0x0F, 0x0F),
-                                                egui::Color32::WHITE,
-                                                egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
-                                                egui::Color32::WHITE,
-                                                egui::Color32::from_rgb(0xE8, 0xE8, 0xE8),
-                                            )
-                                        } else {
-                                            (
-                                                egui::Color32::from_rgb(0x9A, 0x9A, 0x9A),
-                                                egui::Color32::from_rgb(0x1E, 0x1E, 0x1E),
-                                                egui::Color32::from_rgb(0x28, 0x28, 0x28),
-                                                egui::Color32::from_rgb(0x2E, 0x2E, 0x2E),
-                                                egui::Color32::from_rgb(0x46, 0x46, 0x46),
-                                            )
-                                        };
+                                        toggle_colors(folder.enabled);
                                     if draw_library_button(
                                         ui,
                                         if folder.enabled { "On" } else { "Off" },
@@ -2897,7 +2889,10 @@ impl TriangleApp {
                                         );
                                     }
 
-                                    // Folder name + muted path
+                                    // 16px total separation between text column and button group (6px item_spacing + 10px)
+                                    ui.add_space(10.0);
+
+                                    // Folder name + muted path (flush-left column)
                                     let text_w = ui.available_width().max(30.0);
                                     let (info_rect, info_resp) = ui.allocate_exact_size(
                                         egui::vec2(text_w, 30.0),
@@ -2954,10 +2949,16 @@ impl TriangleApp {
                                         info_rect.max,
                                     );
                                     ui.scope_builder(
-                                        egui::UiBuilder::new().max_rect(path_rect),
+                                        egui::UiBuilder::new()
+                                            .max_rect(path_rect)
+                                            .layout(egui::Layout::left_to_right(egui::Align::Min)),
                                         |ui| {
-                                            ui.add(egui::Label::new(path_job).selectable(true))
-                                                .on_hover_text(&full_path);
+                                            ui.add(
+                                                egui::Label::new(path_job)
+                                                    .truncate()
+                                                    .selectable(true),
+                                            )
+                                            .on_hover_text(&full_path);
                                         },
                                     );
                                     info_resp.on_hover_text(&full_path);
