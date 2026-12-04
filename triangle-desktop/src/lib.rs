@@ -4,6 +4,7 @@ pub mod library;
 pub mod log_buffer;
 pub mod mpv_ffi;
 pub mod theme;
+pub mod thumbnail;
 pub mod video_player;
 
 use std::sync::Arc;

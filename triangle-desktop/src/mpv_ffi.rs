@@ -114,6 +114,8 @@ type FnMpvCommandAsync =
     unsafe extern "C" fn(*mut MpvHandle, u64, *const *const c_char) -> c_int;
 type FnMpvSetPropertyAsync =
     unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetProperty =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnMpvGetPropertyString =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char;
 type FnMpvFree = unsafe extern "C" fn(*mut c_void);
@@ -149,6 +151,7 @@ pub struct MpvLibrary {
     mpv_set_option_string: FnMpvSetOptionString,
     mpv_command_async: FnMpvCommandAsync,
     mpv_set_property_async: FnMpvSetPropertyAsync,
+    mpv_get_property: FnMpvGetProperty,
     mpv_get_property_string: FnMpvGetPropertyString,
     mpv_free: FnMpvFree,
     mpv_observe_property: FnMpvObserveProperty,
@@ -209,6 +212,7 @@ impl MpvLibrary {
                     b"mpv_set_property_async\0",
                     FnMpvSetPropertyAsync
                 ),
+                mpv_get_property: load_sym!(b"mpv_get_property\0", FnMpvGetProperty),
                 mpv_get_property_string: load_sym!(
                     b"mpv_get_property_string\0",
                     FnMpvGetPropertyString
@@ -378,6 +382,24 @@ impl MpvLibrary {
             )
         };
         self.check(rc)
+    }
+
+    pub unsafe fn get_property_double(&self, handle: *mut MpvHandle, name: &str) -> Option<f64> {
+        let c_name = CString::new(name).ok()?;
+        let mut val: f64 = 0.0;
+        let rc = unsafe {
+            (self.mpv_get_property)(
+                handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&raw mut val).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 && val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
     }
 
     pub unsafe fn get_property_string(&self, handle: *mut MpvHandle, name: &str) -> Option<String> {
@@ -559,37 +581,18 @@ impl MpvLibrary {
         self.check(rc)
     }
 
-    /// Extracts a single downscaled RGBA thumbnail frame in RAM using mpv's software renderer.
-    #[allow(dead_code)]
-    pub fn extract_sw_thumbnail(&self, file_path: &str, width: usize, height: usize) -> Option<Vec<u8>> {
-        self.extract_sw_thumbnail_and_duration(file_path, width, height)
-            .map(|(rgba, _)| rgba)
-    }
-
-    /// Extracts a single downscaled RGBA thumbnail frame and optional duration in RAM using mpv's
-    /// software renderer, falling back to keyframe-0 decoding if `start=10%` fails on containers
-    /// lacking fast-seek index or duration metadata.
-    pub fn extract_sw_thumbnail_and_duration(
+    /// Extracts the first decoded video keyframe (`0.0s`, no seek) into RGBA bytes using mpv's
+    /// software renderer.
+    pub fn extract_sw_first_frame(
         &self,
-        file_path: &str,
+        source: &str,
         width: usize,
         height: usize,
-    ) -> Option<(Vec<u8>, Option<u64>)> {
+    ) -> Option<Vec<u8>> {
         if width == 0 || height == 0 {
             return None;
         }
-        self.extract_sw_thumbnail_attempt(file_path, width, height, true, 80)
-            .or_else(|| self.extract_sw_thumbnail_attempt(file_path, width, height, false, 80))
-    }
-
-    fn extract_sw_thumbnail_attempt(
-        &self,
-        file_path: &str,
-        width: usize,
-        height: usize,
-        seek_safely: bool,
-        max_polls: usize,
-    ) -> Option<(Vec<u8>, Option<u64>)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         unsafe {
             let handle = self.create();
             if handle.is_null() {
@@ -604,7 +607,6 @@ impl MpvLibrary {
                 ("ytdl", "no"),
                 ("cache", "no"),
                 ("cache-on-disk", "no"),
-                ("hr-seek", "no"),
                 ("quiet", "yes"),
                 ("pause", "yes"),
             ] {
@@ -623,7 +625,7 @@ impl MpvLibrary {
             };
 
             if self
-                .command_async(handle, 1, &["loadfile", file_path, "replace"])
+                .command_async(handle, 1, &["loadfile", source, "replace"])
                 .is_err()
             {
                 self.render_free(sw_ctx);
@@ -633,68 +635,28 @@ impl MpvLibrary {
 
             let mut buf = vec![0u8; width * height * 4];
             let mut file_ready = false;
-            let mut seeking = false;
-            let mut seek_issued = false;
             let mut result = None;
 
-            for _ in 0..max_polls {
-                let ev_ptr = self.wait_event(handle, 0.10);
+            while std::time::Instant::now() < deadline {
+                let ev_ptr = self.wait_event(handle, 0.05);
                 if !ev_ptr.is_null() {
                     let ev = &*ev_ptr;
                     match ev.event_id {
                         MPV_EVENT_END_FILE => break,
-                        MPV_EVENT_FILE_LOADED => {
-                            if seek_safely && !seek_issued {
-                                seek_issued = true;
-                                if let Some(dur) = self
-                                    .get_property_string(handle, "duration")
-                                    .and_then(|s| s.parse::<f64>().ok())
-                                    .filter(|d| d.is_finite() && *d >= 1.0)
-                                {
-                                    let target = (dur * 0.1).min(2.0);
-                                    if target >= 0.25
-                                        && self
-                                            .command_async(
-                                                handle,
-                                                2,
-                                                &[
-                                                    "seek",
-                                                    &format!("{target:.3}"),
-                                                    "absolute+keyframes",
-                                                ],
-                                            )
-                                            .is_ok()
-                                    {
-                                        seeking = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                            if !seeking {
-                                file_ready = true;
-                            }
-                        }
-                        MPV_EVENT_PLAYBACK_RESTART => {
-                            seeking = false;
-                            file_ready = true;
-                        }
-                        MPV_EVENT_VIDEO_RECONFIG if !seeking => {
+                        MPV_EVENT_FILE_LOADED
+                        | MPV_EVENT_VIDEO_RECONFIG
+                        | MPV_EVENT_PLAYBACK_RESTART => {
                             file_ready = true;
                         }
                         _ => {}
                     }
                 }
+
                 if file_ready
-                    && !seeking
                     && (self.render_update(sw_ctx) & MPV_RENDER_UPDATE_FRAME) != 0
                     && self.render_sw_frame(sw_ctx, width, height, &mut buf).is_ok()
                 {
-                    let duration_secs = self
-                        .get_property_string(handle, "duration")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .filter(|d| d.is_finite() && *d >= 1.0)
-                        .map(|d| d.round() as u64);
-                    result = Some((buf, duration_secs));
+                    result = Some(buf);
                     break;
                 }
             }

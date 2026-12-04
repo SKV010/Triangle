@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 pub use catalog::{
-    BLOCKED_IMAGE_EXTENSIONS, MediaItem, MediaType, SUPPORTED_VIDEO_EXTENSIONS, ThumbnailProvider,
+    BLOCKED_IMAGE_EXTENSIONS, MediaItem, MediaType, SUPPORTED_VIDEO_EXTENSIONS,
     fetch_peer_thumbnail, infer_video_mime_from_name, infer_video_mime_type,
     is_blocked_image_extension, is_supported_video_extension, is_supported_video_path,
     is_valid_video_catalog_item,
@@ -392,11 +392,6 @@ impl TriangleNode {
     /// Reads a cached JPEG thumbnail from the node's RAM cache.
     pub fn get_thumbnail(&self, infohash: &str) -> Option<Vec<u8>> {
         self.catalog_state.get_thumbnail(infohash)
-    }
-
-    /// Registers an optional on-demand JPEG thumbnail provider for `GET /thumb/{infohash}` cache misses.
-    pub fn set_thumbnail_provider(&self, provider: Option<ThumbnailProvider>) {
-        self.catalog_state.set_thumbnail_provider(provider);
     }
 
     /// Fetches `GET /thumb/{infohash}` JPEG bytes from a discovered LAN peer (`3s` timeout).

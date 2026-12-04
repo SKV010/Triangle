@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -18,12 +18,12 @@ use crate::log_buffer::{
     LogBuffer, LogEvent, LogLevel, LogPlatform, LogSubsystem, TelemetryStore,
     format_event_line, format_events_jsonl, format_timestamp_hms,
 };
-use crate::mpv_ffi::MpvLibrary;
 use crate::theme::{
     self, BG_CANVAS, BG_CARD, BG_CARD_HOVER, BG_HOVER, BG_SIDEBAR, BG_TOPBAR,
     BORDER_CARD_HOVER, ERROR_RED, ONLINE_GREEN,
     SHARING_GREEN, SHARING_GREEN_HOVER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::thumbnail::{self, ThumbnailManager};
 use crate::video_player::{
     PlayerViewContext, QueueAction, QueueViewEntry, ResolutionPreset, VideoPlayer,
 };
@@ -44,7 +44,6 @@ enum UiCommand {
         item: MediaItem,
         peer_node_id: Option<String>,
     },
-    FetchQueueThumbnails(Vec<(String, Option<String>)>),
     StopPlayback,
     Shutdown,
 }
@@ -55,8 +54,6 @@ struct PendingStreamReady {
     url: String,
 }
 
-type DecodedThumb = ([usize; 2], Vec<u8>);
-
 /// Shared state driven strictly on the independent background backend thread.
 /// The `egui` UI thread reads snapshots only when visible and wakes on `revision` changes.
 struct SharedBackendState {
@@ -65,6 +62,7 @@ struct SharedBackendState {
     device_name: String,
     sharing_enabled: bool,
     local_items: Vec<MediaItem>,
+    local_paths: HashMap<String, String>,
     peers: Vec<PeerInfo>,
     peer_catalogs: HashMap<String, Vec<MediaItem>>,
     active_stats: Option<SwarmStats>,
@@ -74,9 +72,6 @@ struct SharedBackendState {
     status_error: Option<String>,
     pending_stream: Option<PendingStreamReady>,
     pending_toast: Option<String>,
-    pending_thumbnails: HashMap<String, DecodedThumb>,
-    pending_thumbnail_order: VecDeque<String>,
-    failed_thumbnails: HashSet<String>,
     library_folders: Vec<(LibraryFolder, usize)>,
     library_scanning: bool,
 }
@@ -89,6 +84,7 @@ impl SharedBackendState {
             device_name,
             sharing_enabled,
             local_items: Vec::new(),
+            local_paths: HashMap::new(),
             peers: Vec::new(),
             peer_catalogs: HashMap::new(),
             active_stats: None,
@@ -98,9 +94,6 @@ impl SharedBackendState {
             status_error: None,
             pending_stream: None,
             pending_toast: None,
-            pending_thumbnails: HashMap::new(),
-            pending_thumbnail_order: VecDeque::new(),
-            failed_thumbnails: HashSet::new(),
             library_folders: Vec::new(),
             library_scanning: false,
         }
@@ -109,20 +102,6 @@ impl SharedBackendState {
     fn bump(&mut self, repaint_ctx: &egui::Context) {
         self.revision = self.revision.wrapping_add(1).max(1);
         repaint_ctx.request_repaint();
-    }
-
-    fn push_thumbnail(&mut self, infohash: String, size: [usize; 2], rgba: Vec<u8>) {
-        self.failed_thumbnails.remove(&infohash);
-        self.pending_thumbnails.insert(infohash.clone(), (size, rgba));
-        self.pending_thumbnail_order.retain(|k| k != &infohash);
-        self.pending_thumbnail_order.push_back(infohash);
-        while self.pending_thumbnails.len() > 64 {
-            if let Some(oldest) = self.pending_thumbnail_order.pop_front() {
-                self.pending_thumbnails.remove(&oldest);
-            } else {
-                break;
-            }
-        }
     }
 }
 
@@ -139,11 +118,6 @@ struct PopupWindowState {
 }
 
 const DEFAULT_CARD_AMBIENT: egui::Color32 = egui::Color32::from_rgb(56, 56, 56);
-
-struct CachedThumbnail {
-    texture: egui::TextureHandle,
-    ambient_color: egui::Color32,
-}
 
 #[derive(Clone)]
 struct QueueEntry {
@@ -310,23 +284,62 @@ pub struct TriangleApp {
     scrollbar_dragging: bool,
     autoscroll: AutoscrollState,
     context_menu: Option<ContextMenuState>,
-    thumbnails: HashMap<String, CachedThumbnail>,
-    thumbnail_order: VecDeque<String>,
-    thumb_in_flight: HashSet<String>,
-    thumb_failed: HashSet<String>,
+    local_paths: HashMap<String, String>,
+    thumbnail_manager: ThumbnailManager,
     status_error: Option<String>,
     node_starting: bool,
 }
 
+fn configure_comfortaa_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "comfortaa_regular".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/Comfortaa-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "comfortaa_bold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/Comfortaa-Bold.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "comfortaa_light".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/Comfortaa-Light.ttf"
+        ))),
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        prop.insert(0, "comfortaa_regular".to_owned());
+    }
+    fonts.families.insert(
+        egui::FontFamily::Name("comfortaa_bold".into()),
+        vec!["comfortaa_bold".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("comfortaa_light".into()),
+        vec!["comfortaa_light".to_owned()],
+    );
+
+    ctx.set_fonts(fonts);
+}
+
 impl TriangleApp {
     pub fn new(cc: &eframe::CreationContext<'_>, log_buffer: LogBuffer) -> Self {
+        configure_comfortaa_fonts(&cc.egui_ctx);
         theme::apply_triangle_dark_visuals(&cc.egui_ctx);
         cc.egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
             style.visuals.window_corner_radius = egui::CornerRadius::same(14);
             style.visuals.menu_corner_radius = egui::CornerRadius::same(14);
         });
 
-        let exe_dir = PortableConfig::exe_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .or_else(|| PortableConfig::exe_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
         let config_path =
             PortableConfig::default_path().unwrap_or_else(|_| exe_dir.join("config.json"));
         let config = PortableConfig::load_from(&config_path);
@@ -338,14 +351,14 @@ impl TriangleApp {
         )));
 
         let video_player = VideoPlayer::new(&exe_dir, &cc.egui_ctx, &config.default_resolution);
+        let thumbnail_manager = ThumbnailManager::new(&exe_dir, cc.egui_ctx.clone());
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let worker_cfg = config.clone();
         let worker_cfg_path = config_path.clone();
         let repaint_ctx = cc.egui_ctx.clone();
-        let mpv_lib = video_player.mpv_lib();
-        let shared_bg = Arc::clone(&shared_state);
         let hq_telemetry = log_buffer.arc_store();
+        let shared_bg = Arc::clone(&shared_state);
         let backend_done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let backend_done_bg = Arc::clone(&backend_done);
 
@@ -365,7 +378,6 @@ impl TriangleApp {
                     cmd_rx,
                     shared_bg,
                     repaint_ctx,
-                    mpv_lib,
                     hq_telemetry,
                 ));
                 rt.shutdown_timeout(Duration::from_millis(100));
@@ -436,10 +448,8 @@ impl TriangleApp {
             scrollbar_dragging: false,
             autoscroll: AutoscrollState::default(),
             context_menu: None,
-            thumbnails: HashMap::new(),
-            thumbnail_order: VecDeque::new(),
-            thumb_in_flight: HashSet::new(),
-            thumb_failed: HashSet::new(),
+            local_paths: HashMap::new(),
+            thumbnail_manager,
             status_error: None,
             node_starting: true,
             config,
@@ -465,6 +475,7 @@ impl TriangleApp {
         self.sharing_enabled = state.sharing_enabled;
         self.config.sharing_enabled = state.sharing_enabled;
         self.local_items = state.local_items.clone();
+        self.local_paths = state.local_paths.clone();
         self.peers = state.peers.clone();
         self.peer_catalogs = state.peer_catalogs.clone();
         self.active_stats = state.active_stats.clone();
@@ -486,24 +497,10 @@ impl TriangleApp {
 
         let toast_msg = state.pending_toast.take();
         let stream_ready = state.pending_stream.take();
-        let failed_thumbs: Vec<String> = state.failed_thumbnails.drain().collect();
-        let ready_thumbs: Vec<(String, DecodedThumb)> =
-            state.pending_thumbnails.drain().collect();
-        state.pending_thumbnail_order.clear();
         drop(state);
 
         if let Some(msg) = toast_msg {
             self.show_toast(msg);
-        }
-
-        for infohash in failed_thumbs {
-            self.thumb_in_flight.remove(&infohash);
-            self.thumb_failed.insert(infohash);
-        }
-        for (infohash, (size, rgba)) in ready_thumbs {
-            self.thumb_in_flight.remove(&infohash);
-            self.thumb_failed.remove(&infohash);
-            self.insert_thumbnail(ctx, infohash, size, rgba);
         }
 
         if let Some(PendingStreamReady {
@@ -520,41 +517,6 @@ impl TriangleApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
             self.status_error = None;
-        }
-    }
-
-    fn insert_thumbnail(
-        &mut self,
-        ctx: &egui::Context,
-        infohash: String,
-        size: [usize; 2],
-        rgba: Vec<u8>,
-    ) {
-        if size[0] == 0 || size[1] == 0 || rgba.len() != size[0] * size[1] * 4 {
-            return;
-        }
-        let ambient_color = extract_ambient_color(size, &rgba);
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-        let tex = ctx.load_texture(
-            format!("thumb:{infohash}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        self.thumbnails.insert(
-            infohash.clone(),
-            CachedThumbnail {
-                texture: tex,
-                ambient_color,
-            },
-        );
-        self.thumbnail_order.retain(|k| k != &infohash);
-        self.thumbnail_order.push_back(infohash);
-        while self.thumbnails.len() > 64 {
-            if let Some(oldest) = self.thumbnail_order.pop_front() {
-                self.thumbnails.remove(&oldest);
-            } else {
-                break;
-            }
         }
     }
 
@@ -670,7 +632,6 @@ impl TriangleApp {
             .unwrap_or(0);
         self.playback_queue = entries;
         self.queue_index = Some(idx);
-        self.enqueue_missing_queue_thumbnails();
     }
 
     fn enqueue_feed_item(&mut self, entry: &FeedItem) {
@@ -689,7 +650,6 @@ impl TriangleApp {
         if self.queue_index.is_none() {
             self.queue_index = Some(0);
         }
-        self.enqueue_missing_queue_thumbnails();
         self.show_toast(format!("Added \"{}\" to queue", entry.item.title));
     }
 
@@ -831,45 +791,6 @@ impl TriangleApp {
             .iter()
             .position(|e| e.item.infohash == active.item.infohash);
         self.playback_queue = entries;
-        self.thumb_failed.clear();
-        self.enqueue_missing_queue_thumbnails();
-    }
-
-    fn enqueue_missing_queue_thumbnails(&mut self) {
-        let mut missing = Vec::new();
-        for entry in &self.playback_queue {
-            let ih = &entry.item.infohash;
-            if !self.thumbnails.contains_key(ih)
-                && !self.thumb_in_flight.contains(ih)
-                && !self.thumb_failed.contains(ih)
-            {
-                self.thumb_in_flight.insert(ih.clone());
-                missing.push((ih.clone(), entry.peer_node_id.clone()));
-            }
-        }
-        if !missing.is_empty() {
-            let _ = self.cmd_tx.send(UiCommand::FetchQueueThumbnails(missing));
-        }
-    }
-
-    fn enqueue_missing_thumbnails_for_feed(&mut self, feed: &[FeedItem]) {
-        let mut missing = Vec::new();
-        for entry in feed {
-            if entry.item.media_type != MediaType::Video {
-                continue;
-            }
-            let ih = &entry.item.infohash;
-            if !self.thumbnails.contains_key(ih)
-                && !self.thumb_in_flight.contains(ih)
-                && !self.thumb_failed.contains(ih)
-            {
-                self.thumb_in_flight.insert(ih.clone());
-                missing.push((ih.clone(), entry.peer_node_id.clone()));
-            }
-        }
-        if !missing.is_empty() {
-            let _ = self.cmd_tx.send(UiCommand::FetchQueueThumbnails(missing));
-        }
     }
 
     fn apply_queue_action(&mut self, action: QueueAction) {
@@ -999,7 +920,7 @@ impl TriangleApp {
 
     fn trigger_sync(&mut self) {
         self.sync_anim_until = Some(Instant::now() + Duration::from_millis(1200));
-        self.thumb_failed.clear();
+        self.thumbnail_manager.clear_failed_and_stale();
         let _ = self.cmd_tx.send(UiCommand::RefreshCatalogs);
     }
 
@@ -3611,8 +3532,6 @@ impl TriangleApp {
             return;
         }
 
-        self.enqueue_missing_thumbnails_for_feed(&feed);
-
         self.draw_home_scroll_grid(ui, |this, ui, grid_avail_w| {
             let (cols, card_w) = home_grid_layout(grid_avail_w);
             let total_rows = feed.len().div_ceil(cols);
@@ -3871,17 +3790,12 @@ impl TriangleApp {
             .as_ref()
             .is_some_and(|a| a.item.infohash == item.infohash);
 
-        let p = ui.painter();
-
         // Expanded full-card ambient hover plate painted behind thumbnail and footer
         if hover_t > 0.005 {
-            let ambient = self
-                .thumbnails
-                .get(&item.infohash)
-                .map_or(DEFAULT_CARD_AMBIENT, |c| c.ambient_color);
+            let ambient = DEFAULT_CARD_AMBIENT;
             let alpha = (hover_t * 0.24 * 255.0).round().clamp(0.0, 255.0) as u8;
             if alpha > 0 {
-                p.rect_filled(
+                ui.painter().rect_filled(
                     card_rect.expand(8.0),
                     egui::CornerRadius::same(18),
                     egui::Color32::from_rgba_unmultiplied(
@@ -3895,22 +3809,31 @@ impl TriangleApp {
         }
 
         // 16:9 Thumbnail
-        if let Some(cached) = self.thumbnails.get(&item.infohash) {
-            let tex = &cached.texture;
-            egui::Image::new((tex.id(), thumb_rect.size()))
-                .uv(aspect_fill_uv(tex.size(), thumb_rect.size()))
-                .corner_radius(14.0)
-                .paint_at(ui, thumb_rect);
+        let local_path = if entry.peer_node_id.is_none() {
+            self.local_paths.get(&item.infohash).map(String::as_str)
         } else {
-            p.rect_filled(
-                thumb_rect,
-                egui::CornerRadius::same(14),
-                egui::Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            );
-            let emblem_col = egui::Color32::from_rgb(0x6E, 0x6E, 0x6E);
-            theme::draw_play_icon(p, thumb_rect.center(), 24.0, emblem_col);
-        }
+            None
+        };
+        let remote_raw_url = entry.peer_node_id.as_deref().and_then(|pid| {
+            self.peers.iter().find(|p| p.node_id == pid).map(|p| {
+                let host = if p.host.contains(':') && !p.host.starts_with('[') {
+                    format!("[{}]", p.host)
+                } else {
+                    p.host.clone()
+                };
+                format!("http://{host}:{}/raw/{}", p.catalog_port, item.infohash)
+            })
+        });
+        thumbnail::draw_video_thumbnail(
+            ui,
+            &mut self.thumbnail_manager,
+            &item.infohash,
+            local_path,
+            remote_raw_url.as_deref(),
+            thumb_rect,
+        );
 
+        let p = ui.painter();
         if is_active {
             p.rect_stroke(
                 thumb_rect,
@@ -4089,10 +4012,7 @@ impl TriangleApp {
                     ),
                     format_badge: ext.to_owned(),
                     is_playing: self.queue_index == Some(idx),
-                    thumbnail: self
-                        .thumbnails
-                        .get(&entry.item.infohash)
-                        .map(|c| &c.texture),
+                    thumbnail: self.thumbnail_manager.get_texture(&entry.item.infohash),
                 }
             })
             .collect();
@@ -5580,11 +5500,7 @@ impl eframe::App for TriangleApp {
         }
 
         self.sync_from_shared_state(&ctx);
-        if let Some((ih, size, rgba)) = self.video_player.take_captured_thumbnail() {
-            self.thumb_in_flight.remove(&ih);
-            self.thumb_failed.remove(&ih);
-            self.insert_thumbnail(&ctx, ih, size, rgba);
-        }
+        self.thumbnail_manager.poll();
         if self.video_player.take_eof_reached() {
             ctx.request_repaint();
             self.advance_queue_on_eof();
@@ -5639,24 +5555,6 @@ impl eframe::App for TriangleApp {
                 let _ = handle.join();
             }
         }
-    }
-}
-
-fn aspect_fill_uv(tex_size: [usize; 2], target_size: egui::Vec2) -> egui::Rect {
-    let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    if tex_size[0] == 0 || tex_size[1] == 0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
-        return full;
-    }
-    let tex_ar = tex_size[0] as f32 / tex_size[1] as f32;
-    let target_ar = target_size.x / target_size.y;
-    if tex_ar > target_ar {
-        let u_w = (target_ar / tex_ar).clamp(0.01, 1.0);
-        let u_min = (1.0 - u_w) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(u_min, 0.0), egui::pos2(u_min + u_w, 1.0))
-    } else {
-        let v_h = (tex_ar / target_ar).clamp(0.01, 1.0);
-        let v_min = (1.0 - v_h) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(0.0, v_min), egui::pos2(1.0, v_min + v_h))
     }
 }
 
@@ -5927,37 +5825,20 @@ async fn start_node_from_config(
     Ok((Arc::new(node), shared_map))
 }
 
-fn enqueue_local_thumbs(
-    items: &[MediaItem],
-    paths: &HashMap<String, String>,
-    seen: &mut HashSet<String>,
-    thumb_tx: Option<&mpsc::Sender<(String, String)>>,
-) {
-    let Some(tx) = thumb_tx else {
-        return;
-    };
-    for item in items {
-        if item.media_type == MediaType::Video
-            && seen.insert(item.infohash.clone())
-            && let Some(path) = paths.get(&item.infohash)
-        {
-            let _ = tx.send((item.infohash.clone(), path.clone()));
-        }
-    }
-}
-
 fn publish_node_ready(
     shared_state: &Arc<Mutex<SharedBackendState>>,
     repaint_ctx: &egui::Context,
     device_name: String,
     sharing_enabled: bool,
     local_items: Vec<MediaItem>,
+    local_paths: HashMap<String, String>,
 ) {
     if let Ok(mut guard) = shared_state.lock() {
         guard.node_starting = false;
         guard.device_name = device_name;
         guard.sharing_enabled = sharing_enabled;
         guard.local_items = local_items;
+        guard.local_paths = local_paths;
         guard.status_error = None;
         guard.bump(repaint_ctx);
     }
@@ -5986,51 +5867,12 @@ fn publish_toast(
     }
 }
 
-fn enqueue_remote_thumbnail_fetch(
-    node: Arc<TriangleNode>,
-    peer_id: String,
-    infohash: String,
-    sem: Arc<tokio::sync::Semaphore>,
-    shared_state: Arc<Mutex<SharedBackendState>>,
-    repaint_ctx: egui::Context,
-) {
-    tokio::spawn(async move {
-        const MAX_404_RETRIES: usize = 2;
-        for attempt in 0..=MAX_404_RETRIES {
-            let res = {
-                let _permit = sem.acquire().await;
-                node.fetch_peer_thumbnail(peer_id.clone(), infohash.clone())
-                    .await
-            };
-            match res {
-                Ok(Some(jpeg_bytes)) => {
-                    spawn_decode_jpeg_thumbnail(jpeg_bytes, infohash, shared_state, repaint_ctx);
-                    return;
-                }
-                Ok(None) if attempt < MAX_404_RETRIES => {
-                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                }
-                _ => {
-                    if let Ok(mut guard) = shared_state.lock() {
-                        guard.failed_thumbnails.insert(infohash);
-                        guard.bump(&repaint_ctx);
-                    }
-                    return;
-                }
-            }
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn poll_peers_and_catalogs(
     node: &Arc<TriangleNode>,
     shared_state: &Arc<Mutex<SharedBackendState>>,
     repaint_ctx: &egui::Context,
     catalog_grace: &mut HashMap<String, (Vec<MediaItem>, u8)>,
-    prefetched_thumbs: &mut HashSet<String>,
     peer_rtt_log_state: &mut HashMap<String, (usize, Instant, bool)>,
-    thumb_fetch_sem: &Arc<tokio::sync::Semaphore>,
 ) {
     let peers = node.discovered_peers();
     let handles: Vec<_> = peers
@@ -6139,26 +5981,6 @@ async fn poll_peers_and_catalogs(
         }
     }
 
-    // Prefetch thumbnails in the background for newly seen remote videos so they remain ready on un-minimize.
-    for (peer_id, items) in &catalogs {
-        for item in items {
-            if item.media_type == MediaType::Video && prefetched_thumbs.insert(item.infohash.clone())
-            {
-                if prefetched_thumbs.len() > 256 {
-                    prefetched_thumbs.clear();
-                }
-                enqueue_remote_thumbnail_fetch(
-                    Arc::clone(node),
-                    peer_id.clone(),
-                    item.infohash.clone(),
-                    Arc::clone(thumb_fetch_sem),
-                    Arc::clone(shared_state),
-                    repaint_ctx.clone(),
-                );
-            }
-        }
-    }
-
     if let Ok(mut guard) = shared_state.lock() {
         let changed = guard.peers != peers || guard.peer_catalogs != catalogs;
         if changed {
@@ -6175,13 +5997,11 @@ async fn background_poll_and_stats_loop(
     shared_state: Arc<Mutex<SharedBackendState>>,
     repaint_ctx: egui::Context,
     poll_notify: Arc<Notify>,
-    thumb_fetch_sem: Arc<tokio::sync::Semaphore>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick_count: u64 = 0;
     let mut catalog_grace: HashMap<String, (Vec<MediaItem>, u8)> = HashMap::new();
-    let mut prefetched_thumbs: HashSet<String> = HashSet::new();
     let mut peer_rtt_log_state: HashMap<String, (usize, Instant, bool)> = HashMap::new();
 
     loop {
@@ -6201,17 +6021,12 @@ async fn background_poll_and_stats_loop(
         };
 
         if forced || tick_count % 2 == 1 {
-            if forced {
-                prefetched_thumbs.clear();
-            }
             poll_peers_and_catalogs(
                 &n,
                 &shared_state,
                 &repaint_ctx,
                 &mut catalog_grace,
-                &mut prefetched_thumbs,
                 &mut peer_rtt_log_state,
-                &thumb_fetch_sem,
             )
             .await;
         }
@@ -6241,7 +6056,6 @@ async fn backend_loop(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<UiCommand>,
     shared_state: Arc<Mutex<SharedBackendState>>,
     repaint_ctx: egui::Context,
-    mpv_lib: Option<Arc<MpvLibrary>>,
     hq_telemetry: Arc<TelemetryStore>,
 ) {
     let mut node: Option<Arc<TriangleNode>> = None;
@@ -6250,10 +6064,6 @@ async fn backend_loop(
     let active_infohash: Arc<std::sync::RwLock<Option<String>>> =
         Arc::new(std::sync::RwLock::new(None));
     let mut shared_paths_by_hash: HashMap<String, String> = HashMap::new();
-    let provider_paths: Arc<std::sync::RwLock<HashMap<String, String>>> =
-        Arc::new(std::sync::RwLock::new(HashMap::new()));
-    let mut extracted_local_thumbs: HashSet<String> = HashSet::new();
-    let thumb_fetch_sem = Arc::new(tokio::sync::Semaphore::new(2));
     let poll_notify = Arc::new(Notify::new());
     let library_path = AssetLibrary::default_path().unwrap_or_else(|_| {
         cfg_path
@@ -6264,120 +6074,32 @@ async fn backend_loop(
     let mut library = AssetLibrary::load_from(&library_path);
     publish_library_snapshot(&library, false, &shared_state, &repaint_ctx);
 
-    let thumb_tx = mpv_lib.clone().map(|lib| {
-        let (tx, rx) = mpsc::channel::<(String, String)>();
-        let shared_rx = Arc::new(Mutex::new(rx));
-        for worker_idx in 0..2 {
-            let worker_lib = Arc::clone(&lib);
-            let worker_rx = Arc::clone(&shared_rx);
-            let ss = Arc::clone(&shared_state);
-            let rctx = repaint_ctx.clone();
-            let snode = Arc::clone(&shared_node);
-            let _ = std::thread::Builder::new()
-                .name(format!("triangle-thumb-{worker_idx}"))
-                .spawn(move || {
-                    loop {
-                        let next_job = {
-                            let Ok(rx_guard) = worker_rx.lock() else {
-                                break;
-                            };
-                            rx_guard.recv().ok()
-                        };
-                        let Some((infohash, path)) = next_job else {
-                            break;
-                        };
-                        if let Some((rgba, duration_secs)) =
-                            worker_lib.extract_sw_thumbnail_and_duration(&path, 320, 180)
-                        {
-                            if let Ok(guard) = snode.read()
-                                && let Some(n) = guard.as_ref()
-                            {
-                                if let Some(jpeg) = encode_rgba_to_jpeg(&rgba, 320, 180) {
-                                    n.set_thumbnail(infohash.clone(), jpeg);
-                                }
-                                if let Some(dur) = duration_secs.filter(|&d| d > 0) {
-                                    n.set_media_duration(infohash.clone(), dur);
-                                }
-                            }
-                            if let Ok(mut guard) = ss.lock() {
-                                if let Some(dur) = duration_secs.filter(|&d| d > 0) {
-                                    for item in &mut guard.local_items {
-                                        if item.infohash == infohash {
-                                            item.duration_secs = Some(dur);
-                                        }
-                                    }
-                                }
-                                guard.push_thumbnail(infohash, [320, 180], rgba);
-                                guard.bump(&rctx);
-                            }
-                        } else if let Ok(mut guard) = ss.lock() {
-                            guard.failed_thumbnails.insert(infohash);
-                            guard.bump(&rctx);
-                        }
-                    }
-                });
-        }
-        tx
-    });
-
     match start_node_from_config(&mut cfg, &cfg_path, Arc::clone(&hq_telemetry)).await {
         Ok((n, map)) => {
             if let Ok(mut guard) = shared_node.write() {
                 *guard = Some(Arc::clone(&n));
             }
-            if let Some(lib) = mpv_lib.as_ref().map(Arc::clone) {
-                let paths_ref = Arc::clone(&provider_paths);
-                let snode_ref = Arc::clone(&shared_node);
-                n.set_thumbnail_provider(Some(Arc::new(move |infohash: &str| {
-                    let path = paths_ref
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(infohash).cloned())?;
-                    let (rgba, duration_secs) =
-                        lib.extract_sw_thumbnail_and_duration(&path, 320, 180)?;
-                    if let Some(dur) = duration_secs.filter(|&d| d > 0)
-                        && let Ok(guard) = snode_ref.read()
-                        && let Some(node_ref) = guard.as_ref()
-                    {
-                        node_ref.set_media_duration(infohash.to_owned(), dur);
-                    }
-                    encode_rgba_to_jpeg(&rgba, 320, 180)
-                })));
-            }
             node = Some(n);
             shared_paths_by_hash = map;
-            if let Ok(mut guard) = provider_paths.write() {
-                *guard = shared_paths_by_hash.clone();
-            }
             sync_library_with_node(
                 node.as_ref(),
                 &cfg,
                 &mut library,
                 &library_path,
                 &mut shared_paths_by_hash,
-                &mut extracted_local_thumbs,
-                thumb_tx.as_ref(),
                 &shared_state,
                 &repaint_ctx,
             )
             .await;
             if let Some(n) = &node {
-                if let Ok(mut guard) = provider_paths.write() {
-                    *guard = shared_paths_by_hash.clone();
-                }
                 let local_items = n.local_catalog();
-                enqueue_local_thumbs(
-                    &local_items,
-                    &shared_paths_by_hash,
-                    &mut extracted_local_thumbs,
-                    thumb_tx.as_ref(),
-                );
                 publish_node_ready(
                     &shared_state,
                     &repaint_ctx,
                     n.device_name(),
                     n.is_sharing_enabled(),
                     local_items,
+                    shared_paths_by_hash.clone(),
                 );
             }
             poll_notify.notify_one();
@@ -6393,7 +6115,6 @@ async fn backend_loop(
         Arc::clone(&shared_state),
         repaint_ctx.clone(),
         Arc::clone(&poll_notify),
-        Arc::clone(&thumb_fetch_sem),
     ));
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -6423,26 +6144,19 @@ async fn backend_loop(
                             &mut library,
                             &library_path,
                             &mut shared_paths_by_hash,
-                            &mut extracted_local_thumbs,
-                            thumb_tx.as_ref(),
                             &shared_state,
                             &repaint_ctx,
                         )
                         .await;
                         if let Some(n) = &node {
                             let local_items = n.local_catalog();
-                            enqueue_local_thumbs(
-                                &local_items,
-                                &shared_paths_by_hash,
-                                &mut extracted_local_thumbs,
-                                thumb_tx.as_ref(),
-                            );
                             publish_node_ready(
                                 &shared_state,
                                 &repaint_ctx,
                                 n.device_name(),
                                 n.is_sharing_enabled(),
                                 local_items,
+                                shared_paths_by_hash.clone(),
                             );
                         }
                         poll_notify.notify_one();
@@ -6517,18 +6231,10 @@ async fn backend_loop(
                         }
                     }
                     let _ = cfg.save_to(&cfg_path);
-                    if let Ok(mut guard) = provider_paths.write() {
-                        *guard = shared_paths_by_hash.clone();
-                    }
                     let local_items = n.local_catalog();
-                    enqueue_local_thumbs(
-                        &local_items,
-                        &shared_paths_by_hash,
-                        &mut extracted_local_thumbs,
-                        thumb_tx.as_ref(),
-                    );
                     if let Ok(mut guard) = shared_state.lock() {
                         guard.local_items = local_items;
+                        guard.local_paths = shared_paths_by_hash.clone();
                         if added_count > 0 {
                             guard.pending_toast = Some(if added_count == 1 {
                                 "Added 1 video to LAN catalog".to_owned()
@@ -6560,6 +6266,7 @@ async fn backend_loop(
                             let local_items = n.local_catalog();
                             if let Ok(mut guard) = shared_state.lock() {
                                 guard.local_items = local_items;
+                                guard.local_paths = shared_paths_by_hash.clone();
                                 guard.bump(&repaint_ctx);
                             }
                         }
@@ -6581,8 +6288,6 @@ async fn backend_loop(
                         &mut library,
                         &library_path,
                         &mut shared_paths_by_hash,
-                        &mut extracted_local_thumbs,
-                        thumb_tx.as_ref(),
                         &shared_state,
                         &repaint_ctx,
                     )
@@ -6597,8 +6302,6 @@ async fn backend_loop(
                         &mut library,
                         &library_path,
                         &mut shared_paths_by_hash,
-                        &mut extracted_local_thumbs,
-                        thumb_tx.as_ref(),
                         &shared_state,
                         &repaint_ctx,
                     )
@@ -6613,8 +6316,6 @@ async fn backend_loop(
                         &mut library,
                         &library_path,
                         &mut shared_paths_by_hash,
-                        &mut extracted_local_thumbs,
-                        thumb_tx.as_ref(),
                         &shared_state,
                         &repaint_ctx,
                     )
@@ -6629,8 +6330,6 @@ async fn backend_loop(
                     &mut library,
                     &library_path,
                     &mut shared_paths_by_hash,
-                    &mut extracted_local_thumbs,
-                    thumb_tx.as_ref(),
                     &shared_state,
                     &repaint_ctx,
                 )
@@ -6644,8 +6343,6 @@ async fn backend_loop(
                         &mut library,
                         &library_path,
                         &mut shared_paths_by_hash,
-                        &mut extracted_local_thumbs,
-                        thumb_tx.as_ref(),
                         &shared_state,
                         &repaint_ctx,
                     )
@@ -6659,8 +6356,6 @@ async fn backend_loop(
                     &mut library,
                     &library_path,
                     &mut shared_paths_by_hash,
-                    &mut extracted_local_thumbs,
-                    thumb_tx.as_ref(),
                     &shared_state,
                     &repaint_ctx,
                 )
@@ -6676,8 +6371,6 @@ async fn backend_loop(
                     &mut library,
                     &library_path,
                     &mut shared_paths_by_hash,
-                    &mut extracted_local_thumbs,
-                    thumb_tx.as_ref(),
                     &shared_state,
                     &repaint_ctx,
                 )
@@ -6725,41 +6418,6 @@ async fn backend_loop(
                     }
                 }
             }
-            UiCommand::FetchQueueThumbnails(items) => {
-                for (infohash, peer_node_id) in items {
-                    let Some(n) = node.as_ref() else {
-                        if let Ok(mut guard) = shared_state.lock() {
-                            guard.failed_thumbnails.insert(infohash);
-                            guard.bump(&repaint_ctx);
-                        }
-                        continue;
-                    };
-                    if let Some(peer_id) = peer_node_id {
-                        enqueue_remote_thumbnail_fetch(
-                            Arc::clone(n),
-                            peer_id,
-                            infohash,
-                            Arc::clone(&thumb_fetch_sem),
-                            Arc::clone(&shared_state),
-                            repaint_ctx.clone(),
-                        );
-                    } else if let Some(jpeg_bytes) = n.get_thumbnail(&infohash) {
-                        spawn_decode_jpeg_thumbnail(
-                            jpeg_bytes,
-                            infohash,
-                            Arc::clone(&shared_state),
-                            repaint_ctx.clone(),
-                        );
-                    } else if let (Some(path), Some(tx)) =
-                        (shared_paths_by_hash.get(&infohash), thumb_tx.as_ref())
-                    {
-                        let _ = tx.send((infohash, path.clone()));
-                    } else if let Ok(mut guard) = shared_state.lock() {
-                        guard.failed_thumbnails.insert(infohash);
-                        guard.bump(&repaint_ctx);
-                    }
-                }
-            }
             UiCommand::StopPlayback => {
                 let prev_ih = active_infohash.write().ok().and_then(|mut g| g.take());
                 if let Some(prev) = prev_ih
@@ -6788,9 +6446,6 @@ async fn backend_loop(
                 break;
             }
         }
-        if let Ok(mut guard) = provider_paths.write() {
-            *guard = shared_paths_by_hash.clone();
-        }
     }
     poll_task.abort();
 }
@@ -6813,15 +6468,12 @@ fn publish_library_snapshot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn sync_library_with_node(
     node: Option<&Arc<TriangleNode>>,
     cfg: &PortableConfig,
     library: &mut AssetLibrary,
     library_path: &std::path::Path,
     shared_paths_by_hash: &mut HashMap<String, String>,
-    extracted_local_thumbs: &mut HashSet<String>,
-    thumb_tx: Option<&mpsc::Sender<(String, String)>>,
     shared_state: &Arc<Mutex<SharedBackendState>>,
     repaint_ctx: &egui::Context,
 ) {
@@ -6903,14 +6555,9 @@ async fn sync_library_with_node(
                 library.set_duration_by_infohash(&item.infohash, dur);
             }
         }
-        enqueue_local_thumbs(
-            &local_items,
-            shared_paths_by_hash,
-            extracted_local_thumbs,
-            thumb_tx,
-        );
         if let Ok(mut guard) = shared_state.lock() {
             guard.local_items = local_items;
+            guard.local_paths = shared_paths_by_hash.clone();
         }
     }
 
@@ -6927,116 +6574,6 @@ async fn sync_library_with_node(
         "library folder sync completed"
     );
     publish_library_snapshot(library, false, shared_state, repaint_ctx);
-}
-
-fn spawn_decode_jpeg_thumbnail(
-    jpeg_bytes: Vec<u8>,
-    infohash: String,
-    shared_state: Arc<Mutex<SharedBackendState>>,
-    rctx: egui::Context,
-) {
-    tokio::spawn(async move {
-        let decoded = tokio::task::spawn_blocking(move || decode_jpeg_to_rgba(&jpeg_bytes)).await;
-        if let Ok(mut guard) = shared_state.lock() {
-            if let Ok(Some((size, rgba))) = decoded {
-                guard.push_thumbnail(infohash, size, rgba);
-            } else {
-                guard.failed_thumbnails.insert(infohash);
-            }
-            guard.bump(&rctx);
-        }
-    });
-}
-
-fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
-    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-    let mut out = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
-    encoder
-        .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
-        .ok()?;
-    Some(out)
-}
-
-fn extract_ambient_color(size: [usize; 2], rgba: &[u8]) -> egui::Color32 {
-    let pixel_count = size[0].saturating_mul(size[1]);
-    if pixel_count == 0 || rgba.len() < pixel_count * 4 {
-        return DEFAULT_CARD_AMBIENT;
-    }
-
-    let stride = (pixel_count / 2048).max(1);
-    let mut sum_r = 0.0f64;
-    let mut sum_g = 0.0f64;
-    let mut sum_b = 0.0f64;
-    let mut weight_sum = 0.0f64;
-
-    for idx in (0..pixel_count).step_by(stride) {
-        let off = idx * 4;
-        let a = rgba[off + 3];
-        if a < 16 {
-            continue;
-        }
-        let r = rgba[off] as f64;
-        let g = rgba[off + 1] as f64;
-        let b = rgba[off + 2] as f64;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if lum < 18.0 {
-            continue;
-        }
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let chroma_weight = 1.0 + ((max_c - min_c) / 255.0) * 1.5;
-        sum_r += r * chroma_weight;
-        sum_g += g * chroma_weight;
-        sum_b += b * chroma_weight;
-        weight_sum += chroma_weight;
-    }
-
-    if weight_sum <= 0.0 {
-        return DEFAULT_CARD_AMBIENT;
-    }
-
-    let mut r = (sum_r / weight_sum) as f32;
-    let mut g = (sum_g / weight_sum) as f32;
-    let mut b = (sum_b / weight_sum) as f32;
-
-    // Gently boost saturation so colorful thumbnails read clearly
-    let max_c = r.max(g).max(b);
-    let min_c = r.min(g).min(b);
-    if max_c - min_c > 4.0 {
-        let mid = (max_c + min_c) * 0.5;
-        let sat_boost = 1.35;
-        r = (mid + (r - mid) * sat_boost).clamp(0.0, 255.0);
-        g = (mid + (g - mid) * sat_boost).clamp(0.0, 255.0);
-        b = (mid + (b - mid) * sat_boost).clamp(0.0, 255.0);
-    }
-
-    // Cap brightness so the tint remains subtle over #0F0F0F
-    let peak = r.max(g).max(b);
-    if peak > 190.0 {
-        let scale = 190.0 / peak;
-        r *= scale;
-        g *= scale;
-        b *= scale;
-    } else if peak > 0.0 && peak < 56.0 {
-        let scale = 56.0 / peak;
-        r = (r * scale).min(255.0);
-        g = (g * scale).min(255.0);
-        b = (b * scale).min(255.0);
-    }
-
-    egui::Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8)
-}
-
-fn decode_jpeg_to_rgba(bytes: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    Some(([w as usize, h as usize], rgba.into_raw()))
 }
 
 #[cfg(test)]
@@ -7099,27 +6636,6 @@ mod tests {
         assert!(collected.contains(&vid2));
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn extract_ambient_color_handles_black_fallback_and_vivid_tints() {
-        let black_rgba = vec![0, 0, 0, 255, 10, 10, 10, 255];
-        assert_eq!(
-            extract_ambient_color([2, 1], &black_rgba),
-            DEFAULT_CARD_AMBIENT
-        );
-
-        let mut magenta_with_black_bars = Vec::new();
-        for _ in 0..8 {
-            magenta_with_black_bars.extend_from_slice(&[5, 5, 5, 255]);
-        }
-        for _ in 0..8 {
-            magenta_with_black_bars.extend_from_slice(&[220, 40, 180, 255]);
-        }
-        let ambient = extract_ambient_color([4, 4], &magenta_with_black_bars);
-        assert!(ambient.r() > ambient.g() + 40);
-        assert!(ambient.b() > ambient.g() + 40);
-        assert!(ambient.r() <= 190 && ambient.b() <= 190);
     }
 
     #[test]

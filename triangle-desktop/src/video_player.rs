@@ -43,10 +43,6 @@ struct MpvGlState {
     fbo: Option<glow::NativeFramebuffer>,
     color_tex: Option<glow::NativeTexture>,
     fbo_size: (i32, i32),
-    thumb_fbo: Option<glow::NativeFramebuffer>,
-    thumb_tex: Option<glow::NativeTexture>,
-    capture_thumb_requested: AtomicBool,
-    captured_thumb: Option<Vec<u8>>,
     clear_fbo: AtomicBool,
     awaiting_new_file: AtomicBool,
     has_rendered_first_frame: AtomicBool,
@@ -381,9 +377,6 @@ pub struct VideoPlayer {
     queue_drag_pointer_y: f32,
     queue_drag_session: u64,
     ep_preview_hovered: bool,
-    thumb_capture_done: bool,
-    thumb_capture_attempts: u8,
-    next_thumb_attempt_pos: f64,
     last_paused_for_icon: bool,
     play_pause_anim_start: Option<Instant>,
 }
@@ -492,30 +485,13 @@ impl VideoPlayer {
             queue_drag_pointer_y: 0.0,
             queue_drag_session: 0,
             ep_preview_hovered: false,
-            thumb_capture_done: false,
-            thumb_capture_attempts: 0,
-            next_thumb_attempt_pos: 1.0,
             last_paused_for_icon: false,
             play_pause_anim_start: None,
         }
     }
 
-    pub fn mpv_lib(&self) -> Option<Arc<MpvLibrary>> {
-        self.gl_state
-            .as_ref()
-            .and_then(|s| s.lock().ok())
-            .map(|s| Arc::clone(&s.lib))
-    }
-
-    pub fn take_captured_thumbnail(&mut self) -> Option<(String, [usize; 2], Vec<u8>)> {
-        let infohash = self.current_infohash.as_ref()?.clone();
-        let state_arc = self.gl_state.as_ref()?;
-        let Ok(mut state) = state_arc.lock() else {
-            return None;
-        };
-        let rgba = state.captured_thumb.take()?;
-        self.thumb_capture_done = true;
-        Some((infohash, [THUMB_W as usize, THUMB_H as usize], rgba))
+    pub fn init_error(&self) -> Option<&str> {
+        self.init_error.as_deref()
     }
 
     pub fn set_default_resolution(&mut self, key: &str) {
@@ -628,10 +604,6 @@ impl VideoPlayer {
                 fbo: None,
                 color_tex: None,
                 fbo_size: (0, 0),
-                thumb_fbo: None,
-                thumb_tex: None,
-                capture_thumb_requested: AtomicBool::new(false),
-                captured_thumb: None,
                 clear_fbo: AtomicBool::new(true),
                 awaiting_new_file: AtomicBool::new(false),
                 has_rendered_first_frame: AtomicBool::new(false),
@@ -643,9 +615,6 @@ impl VideoPlayer {
         self.current_url = Some(url.to_owned());
         self.current_infohash = infohash;
         self.current_title = title;
-        self.thumb_capture_done = false;
-        self.thumb_capture_attempts = 0;
-        self.next_thumb_attempt_pos = 1.0;
         self.reset_queue_drag_state();
         self.ep_preview_hovered = false;
         self.playback_error = None;
@@ -687,13 +656,11 @@ impl VideoPlayer {
         self.volume_dragging = false;
 
         if let Some(state_arc) = &self.gl_state
-            && let Ok(mut state) = state_arc.lock()
+            && let Ok(state) = state_arc.lock()
         {
             state.has_rendered_first_frame.store(false, Ordering::Release);
             state.awaiting_new_file.store(true, Ordering::Release);
             state.clear_fbo.store(true, Ordering::Release);
-            state.capture_thumb_requested.store(false, Ordering::Release);
-            state.captured_thumb = None;
             unsafe {
                 let _ = state
                     .lib
@@ -728,8 +695,6 @@ impl VideoPlayer {
         self.current_url = None;
         self.current_infohash = None;
         self.current_title.clear();
-        self.thumb_capture_done = false;
-        self.thumb_capture_attempts = 0;
         self.queue_drawer_open = false;
         self.reset_queue_drag_state();
         self.ep_preview_hovered = false;
@@ -764,13 +729,11 @@ impl VideoPlayer {
         self.seek_feedback_text = None;
 
         if let Some(state_arc) = &self.gl_state
-            && let Ok(mut state) = state_arc.lock()
+            && let Ok(state) = state_arc.lock()
         {
             state.has_rendered_first_frame.store(false, Ordering::Release);
             state.awaiting_new_file.store(false, Ordering::Release);
             state.clear_fbo.store(true, Ordering::Release);
-            state.capture_thumb_requested.store(false, Ordering::Release);
-            state.captured_thumb = None;
             unsafe {
                 let _ = state
                     .lib
@@ -1355,21 +1318,6 @@ impl VideoPlayer {
         let mut action = PlayerUiAction::default();
         if self.current_url.is_some() {
             self.drain_mpv_events();
-        }
-
-        if !self.thumb_capture_done
-            && self.current_infohash.is_some()
-            && self.position_secs >= self.next_thumb_attempt_pos
-            && let Some(state_arc) = &self.gl_state
-            && let Ok(state) = state_arc.lock()
-            && state.has_rendered_first_frame.load(Ordering::Acquire)
-        {
-            state.capture_thumb_requested.store(true, Ordering::Release);
-            self.next_thumb_attempt_pos = self.position_secs + 0.6;
-            self.thumb_capture_attempts = self.thumb_capture_attempts.saturating_add(1);
-            if self.thumb_capture_attempts >= 4 {
-                self.thumb_capture_done = true;
-            }
         }
 
         if let Some(err) = &self.init_error {
@@ -2709,8 +2657,6 @@ impl VideoPlayer {
 }
 
 const NETFLIX_RED: egui::Color32 = egui::Color32::from_rgb(0xE5, 0x09, 0x14);
-const THUMB_W: i32 = 240;
-const THUMB_H: i32 = 135;
 
 fn nf_surface() -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(20, 20, 20, 235)
@@ -4512,106 +4458,6 @@ fn render_mpv_into_rect(
         }
 
         if state.has_rendered_first_frame.load(Ordering::Acquire) {
-            if rendered_new_frame
-                && state.capture_thumb_requested.load(Ordering::Acquire)
-                && state.captured_thumb.is_none()
-            {
-                if state.thumb_fbo.is_none()
-                    && let (Ok(tfbo), Ok(ttex)) = (gl.create_framebuffer(), gl.create_texture())
-                {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(ttex));
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MAG_FILTER,
-                        glow::LINEAR as i32,
-                    );
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        THUMB_W,
-                        THUMB_H,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(None),
-                    );
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(tfbo));
-                    gl.framebuffer_texture_2d(
-                        glow::FRAMEBUFFER,
-                        glow::COLOR_ATTACHMENT0,
-                        glow::TEXTURE_2D,
-                        Some(ttex),
-                        0,
-                    );
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                    state.thumb_fbo = Some(tfbo);
-                    state.thumb_tex = Some(ttex);
-                }
-                if let Some(tfbo) = state.thumb_fbo {
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(tfbo));
-                    let target_aspect = (THUMB_W as f32) / (THUMB_H as f32);
-                    let src_aspect = (w as f32) / (h.max(1) as f32);
-                    let (sx0, sy0, sx1, sy1) = if src_aspect > target_aspect {
-                        let crop_w = ((h as f32) * target_aspect).round() as i32;
-                        let x0 = ((w - crop_w) / 2).max(0);
-                        (x0, 0, (x0 + crop_w).min(w), h)
-                    } else {
-                        let crop_h = ((w as f32) / target_aspect).round() as i32;
-                        let y0 = ((h - crop_h) / 2).max(0);
-                        (0, y0, w, (y0 + crop_h).min(h))
-                    };
-                    gl.blit_framebuffer(
-                        sx0,
-                        sy0,
-                        sx1,
-                        sy1,
-                        0,
-                        0,
-                        THUMB_W,
-                        THUMB_H,
-                        glow::COLOR_BUFFER_BIT,
-                        glow::LINEAR,
-                    );
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(tfbo));
-                    let row_bytes = (THUMB_W as usize) * 4;
-                    let mut raw = vec![0u8; row_bytes * (THUMB_H as usize)];
-                    gl.read_pixels(
-                        0,
-                        0,
-                        THUMB_W,
-                        THUMB_H,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelPackData::Slice(Some(&mut raw)),
-                    );
-                    let non_black = raw
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .step_by(16)
-                        .any(|px| px[0] > 12 || px[1] > 12 || px[2] > 12);
-                    if non_black {
-                        let mut flipped = vec![0u8; raw.len()];
-                        let th = THUMB_H as usize;
-                        for y in 0..th {
-                            let src_start = (th - 1 - y) * row_bytes;
-                            let dst_start = y * row_bytes;
-                            flipped[dst_start..dst_start + row_bytes]
-                                .copy_from_slice(&raw[src_start..src_start + row_bytes]);
-                        }
-                        state.captured_thumb = Some(flipped);
-                        state.capture_thumb_requested.store(false, Ordering::Release);
-                    }
-                }
-            }
-
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_fbo);
             gl.blit_framebuffer(

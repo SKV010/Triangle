@@ -106,9 +106,6 @@ class MainActivity : ComponentActivity() {
                     onClosePlayer = { svc?.closeStream() },
                     onRefresh = { svc?.refreshNow() },
                     onDismissStatus = { svc?.clearStatusMessage() },
-                    onFetchThumbnail = { peerNodeId, infohash ->
-                        svc?.fetchPeerThumbnail(peerNodeId, infohash)
-                    },
                     onPlayerTelemetry = { level, subsystem, message, details ->
                         svc?.recordPlayerTelemetry(level, subsystem, message, details)
                     },

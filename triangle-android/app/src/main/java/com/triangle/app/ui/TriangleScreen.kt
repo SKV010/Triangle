@@ -140,18 +140,14 @@ import com.triangle.app.ffi.MediaItem
 import com.triangle.app.ffi.formatBytes
 import com.triangle.app.ffi.formatDuration
 import com.triangle.app.service.TriangleUiState
+import com.triangle.app.thumbnail.ThumbnailManager
+import com.triangle.app.thumbnail.VideoThumbnail
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-
-private sealed interface ThumbnailLoadState {
-    data object Loading : ThumbnailLoadState
-    data class Loaded(val bitmap: ImageBitmap) : ThumbnailLoadState
-    data object Failed : ThumbnailLoadState
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -169,7 +165,6 @@ fun TriangleScreen(
     onClosePlayer: () -> Unit,
     onRefresh: () -> Unit,
     onDismissStatus: () -> Unit,
-    onFetchThumbnail: suspend (peerNodeId: String, infohash: String) -> ByteArray?,
     onPlayerTelemetry: (level: String, subsystem: String, message: String, details: Map<String, String>) -> Unit = { _, _, _, _ -> },
 ) {
     val activeStream = state.activeStream
@@ -202,56 +197,12 @@ fun TriangleScreen(
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showOnStreamCenter by remember { mutableStateOf(false) }
-    var thumbRetryNonce by remember { mutableIntStateOf(0) }
     var refreshTapNonce by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val thumbStates = remember { mutableStateMapOf<String, ThumbnailLoadState>() }
-    val thumbSemaphore = remember { Semaphore(2) }
-    val thumbScope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     var fabVisible by remember { mutableStateOf(true) }
     val haptic = LocalHapticFeedback.current
-
-    fun requestThumbnail(entry: FeedEntry) {
-        val key = entry.item.infohash
-        if (thumbStates.containsKey(key)) return
-        val peerId = entry.peerNodeId
-        if (peerId == null) {
-            thumbStates[key] = ThumbnailLoadState.Failed
-            return
-        }
-        thumbStates[key] = ThumbnailLoadState.Loading
-        thumbScope.launch(Dispatchers.IO) {
-            val backoffsMs = longArrayOf(400L, 1000L)
-            var loadedBitmap: ImageBitmap? = null
-            for (attempt in 0..2) {
-                val bytes = thumbSemaphore.withPermit {
-                    runCatching { onFetchThumbnail(peerId, key) }.getOrNull()
-                }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    val decoded = withContext(Dispatchers.Default) {
-                        runCatching {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                        }.getOrNull()
-                    }
-                    if (decoded != null) {
-                        loadedBitmap = decoded
-                        break
-                    }
-                }
-                if (attempt < backoffsMs.size) {
-                    delay(backoffsMs[attempt])
-                }
-            }
-            withContext(Dispatchers.Main) {
-                if (loadedBitmap != null) {
-                    thumbStates[key] = ThumbnailLoadState.Loaded(loadedBitmap)
-                } else {
-                    thumbStates.remove(key)
-                }
-            }
-        }
-    }
+    val peerById = remember(state.peers) { state.peers.associateBy { it.nodeId } }
 
     if (showOnStreamCenter) {
         BackHandler { showOnStreamCenter = false }
@@ -432,11 +383,7 @@ fun TriangleScreen(
                             IconButton(
                                 onClick = {
                                     refreshTapNonce++
-                                    val failedKeys = thumbStates.entries
-                                        .filter { it.value !is ThumbnailLoadState.Loaded }
-                                        .map { it.key }
-                                    failedKeys.forEach { thumbStates.remove(it) }
-                                    thumbRetryNonce++
+                                    ThumbnailManager.refreshFailed()
                                     onRefresh()
                                 },
                                 interactionSource = refreshInteraction,
@@ -580,15 +527,20 @@ fun TriangleScreen(
                                         items = state.feedEntries,
                                         key = { "${it.peerNodeId ?: "local"}_${it.item.infohash}" },
                                     ) { entry ->
-                                        val thumbState = thumbStates[entry.item.infohash]
-                                        LaunchedEffect(entry.item.infohash, thumbRetryNonce) {
-                                            if (thumbState == null) {
-                                                requestThumbnail(entry)
+                                        val peer = entry.peerNodeId?.let { peerById[it] }
+                                        val remoteRawUrl = if (peer != null && peer.host.isNotBlank() && peer.catalogPort > 0) {
+                                            val formattedHost = if (peer.host.contains(':') && !peer.host.startsWith("[")) {
+                                                "[${peer.host}]"
+                                            } else {
+                                                peer.host
                                             }
+                                            "http://$formattedHost:${peer.catalogPort}/raw/${entry.item.infohash.trim().lowercase()}"
+                                        } else {
+                                            null
                                         }
                                         VideoGridCard(
                                             entry = entry,
-                                            thumbState = thumbState,
+                                            remoteRawUrl = remoteRawUrl,
                                             onClick = { onOpenMedia(entry) },
                                             modifier = Modifier.animateItem(),
                                         )
@@ -682,33 +634,9 @@ fun TriangleScreen(
 }
 
 @Composable
-private fun ThumbnailShimmerBox(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "thumb_shimmer")
-    val shimmerProgress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmer_x",
-    )
-    val brush = Brush.linearGradient(
-        colors = listOf(
-            TriangleColors.ThumbnailPlaceholder,
-            Color(0xFF232323),
-            TriangleColors.ThumbnailPlaceholder,
-        ),
-        start = Offset(x = -300f + shimmerProgress * 900f, y = 0f),
-        end = Offset(x = shimmerProgress * 900f, y = 240f),
-    )
-    Box(modifier = modifier.background(brush))
-}
-
-@Composable
 private fun VideoGridCard(
     entry: FeedEntry,
-    thumbState: ThumbnailLoadState?,
+    remoteRawUrl: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -722,13 +650,6 @@ private fun VideoGridCard(
         targetValue = if (isPressed) 0.97f else 1f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "card_press_scale",
-    )
-
-    val loadedBitmap = (thumbState as? ThumbnailLoadState.Loaded)?.bitmap
-    val imageAlpha by animateFloatAsState(
-        targetValue = if (loadedBitmap != null) 1f else 0f,
-        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
-        label = "thumb_alpha",
     )
 
     Column(
@@ -749,31 +670,14 @@ private fun VideoGridCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(10.dp))
-                .background(TriangleColors.ThumbnailPlaceholder),
-            contentAlignment = Alignment.Center,
+                .clip(RoundedCornerShape(10.dp)),
         ) {
-            if (thumbState is ThumbnailLoadState.Loading || thumbState == null) {
-                ThumbnailShimmerBox(modifier = Modifier.fillMaxSize())
-            }
-
-            if (loadedBitmap != null) {
-                Image(
-                    bitmap = loadedBitmap,
-                    contentDescription = entry.item.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = imageAlpha },
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = null,
-                    tint = TriangleColors.TextSecondary.copy(alpha = 0.35f),
-                    modifier = Modifier.size(34.dp),
-                )
-            }
+            VideoThumbnail(
+                infohash = entry.item.infohash,
+                localUri = null,
+                remoteRawUrl = remoteRawUrl,
+                modifier = Modifier.fillMaxSize(),
+            )
 
             if (durationText != null) {
                 Box(

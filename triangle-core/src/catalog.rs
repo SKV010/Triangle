@@ -37,14 +37,10 @@ pub const THUMB_CACHE_MAX_ENTRIES: usize = 64;
 /// Timeout for fetching a peer's `/thumb/{infohash}` JPEG over LAN HTTP.
 const THUMB_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Optional callback invoked on cache miss to supply JPEG thumbnail bytes for an `infohash`.
-pub type ThumbnailProvider = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
-
 #[derive(Default)]
 struct ThumbnailStore {
     entries: HashMap<String, Vec<u8>>,
     order: VecDeque<String>,
-    provider: Option<ThumbnailProvider>,
 }
 
 /// Cross-client video container extensions supported by both `libmpv` (PC) and Media3 (Android) (lowercase).
@@ -424,19 +420,6 @@ impl CatalogState {
             false
         }
     }
-
-    pub fn set_thumbnail_provider(&self, provider: Option<ThumbnailProvider>) {
-        if let Ok(mut guard) = self.thumbs.write() {
-            guard.provider = provider;
-        }
-    }
-
-    fn thumbnail_provider(&self) -> Option<ThumbnailProvider> {
-        self.thumbs
-            .read()
-            .ok()
-            .and_then(|guard| guard.provider.clone())
-    }
 }
 
 const RAW_STREAM_CHUNK_SIZE: usize = 512 * 1024;
@@ -648,28 +631,6 @@ async fn get_thumb_handler(
             "served /thumb"
         );
         return build_thumb_response(bytes, duration_secs);
-    }
-
-    if let Some(provider) = state.thumbnail_provider() {
-        let lookup_key = key.clone();
-        if let Ok(Some(bytes)) =
-            tokio::task::spawn_blocking(move || provider(&lookup_key)).await
-            && !bytes.is_empty()
-        {
-            state.set_thumbnail(&key, bytes.clone());
-            let duration_secs = state.get_media_duration(&key);
-            let byte_len = bytes.len();
-            tracing::debug!(
-                subsystem = "catalog",
-                infohash = %key,
-                source = "extracted",
-                bytes = byte_len,
-                latency_ms = started.elapsed().as_millis() as u64,
-                duration_secs = ?duration_secs,
-                "served /thumb"
-            );
-            return build_thumb_response(bytes, duration_secs);
-        }
     }
 
     tracing::warn!(
@@ -1477,18 +1438,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thumb_endpoint_serves_cached_jpeg_uses_provider_and_caps_at_64() {
+    async fn thumb_endpoint_serves_cached_jpeg_and_caps_at_64() {
         let state = CatalogState::new(true, 51413);
-        let provider_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&provider_calls);
-        state.set_thumbnail_provider(Some(Arc::new(move |ih| {
-            calls_clone.fetch_add(1, Ordering::SeqCst);
-            if ih == "providedhash" {
-                Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
-            } else {
-                None
-            }
-        })));
 
         let mut server = CatalogServer::start(0, state.clone())
             .await
@@ -1500,17 +1451,6 @@ mod tests {
             .await
             .expect("fetch missing thumb");
         assert_eq!(missing, None);
-
-        // Provider supplies bytes on first request and caches them for subsequent requests
-        let provided = fetch_peer_thumbnail("127.0.0.1", port, "ProvidedHash")
-            .await
-            .expect("fetch provided thumb");
-        assert_eq!(provided, Some(vec![0xFF, 0xD8, 0xFF, 0xD9]));
-        let provided_cached = fetch_peer_thumbnail("127.0.0.1", port, "providedhash")
-            .await
-            .expect("fetch cached provided thumb");
-        assert_eq!(provided_cached, Some(vec![0xFF, 0xD8, 0xFF, 0xD9]));
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 2); // 1 for missinghash, 1 for providedhash
 
         // Explicit cache insertion + 64-entry cap eviction
         for i in 0..70_u32 {
