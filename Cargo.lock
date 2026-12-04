@@ -5848,13 +5848,9 @@ dependencies = [
 name = "triangle-desktop"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "chrono",
  "eframe",
  "egui_glow",
- "http-body-util",
- "hyper",
- "hyper-util",
  "image",
  "libloading 0.9.1",
  "rfd",
@@ -5875,7 +5871,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "triangle-core",
 ]

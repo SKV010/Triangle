@@ -1,8 +1,6 @@
 package com.triangle.tv
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -24,16 +22,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.PlayerView
-import com.triangle.app.ffi.MediaType
 import com.triangle.app.ffi.cleanMediaTitle
 import com.triangle.app.ffi.formatBytes
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 
 @OptIn(UnstableApi::class)
@@ -57,9 +48,6 @@ class TvPlayerController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var exoPlayer: ExoPlayer? = null
     private var currentStream: ActiveStream? = null
-    private var currentBitmap: Bitmap? = null
-    private var imageLoadJob: Job? = null
-    private var hudVisibleForImage = true
     private var lastRamCachedBytes = 0L
     private var lastRamCapacityBytes = 16L * 1024L * 1024L
 
@@ -84,10 +72,7 @@ class TvPlayerController(
         get() = playerRoot.visibility == View.VISIBLE
 
     val isVideoMode: Boolean
-        get() = currentStream?.entry?.item?.mediaType == MediaType.Video
-
-    val isImageMode: Boolean
-        get() = currentStream?.entry?.item?.mediaType == MediaType.Image
+        get() = currentStream != null
 
     val isTransportScrubberVisible: Boolean
         get() = isVideoMode && playerView.isControllerFullyVisible
@@ -109,11 +94,7 @@ class TvPlayerController(
         titleText.text = cleanMediaTitle(stream.entry.item.title)
         updateRamStats(ramCachedBytes, ramCapacityBytes)
 
-        if (stream.entry.item.mediaType == MediaType.Image) {
-            openImage(stream)
-        } else {
-            openVideo(stream)
-        }
+        openVideo(stream)
     }
 
     fun updateRamStats(ramCachedBytes: Long, ramCapacityBytes: Long) {
@@ -122,11 +103,7 @@ class TvPlayerController(
         val stream = currentStream ?: return
         val ramLabel = "RAM: ${formatBytes(ramCachedBytes)} / ${formatBytes(ramCapacityBytes)}"
         loadingRamText.text = ramLabel
-        subtitleText.text = if (stream.entry.item.mediaType == MediaType.Image) {
-            "From ${stream.entry.peerName} • ${formatBytes(stream.entry.item.sizeBytes)} • RAM-only"
-        } else {
-            "From ${stream.entry.peerName} • $ramLabel"
-        }
+        subtitleText.text = "From ${stream.entry.peerName} • $ramLabel"
     }
 
     fun hideTransportScrubber() {
@@ -165,12 +142,6 @@ class TvPlayerController(
         val nextPlay = explicitPlay ?: !player.playWhenReady
         player.playWhenReady = nextPlay
         showVideoHudTransient(if (nextPlay) "PLAYING" else "PAUSED")
-    }
-
-    fun toggleImageHud() {
-        if (!isImageMode) return
-        hudVisibleForImage = !hudVisibleForImage
-        hudTop.visibility = if (hudVisibleForImage) View.VISIBLE else View.GONE
     }
 
     fun close() {
@@ -270,49 +241,6 @@ class TvPlayerController(
         mainHandler.post(progressTickRunnable)
     }
 
-    private fun openImage(stream: ActiveStream) {
-        playerView.visibility = View.GONE
-        hudBottom.visibility = View.GONE
-        hudVisibleForImage = true
-        hudTop.visibility = View.VISIBLE
-        imageView.visibility = View.VISIBLE
-        loadingOverlay.visibility = View.VISIBLE
-
-        imageLoadJob = scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val conn = (URL(stream.streamUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 10_000
-                        readTimeout = 20_000
-                        useCaches = false
-                    }
-                    try {
-                        val code = conn.responseCode
-                        if (code !in 200..299) {
-                            error("HTTP $code")
-                        }
-                        val bytes = conn.inputStream.use { it.readBytes() }
-                        decodeDownsampledBitmap(bytes, maxWidth = 1920, maxHeight = 1080)
-                            ?: error("Unsupported or corrupted image")
-                    } finally {
-                        conn.disconnect()
-                    }
-                }
-            }
-
-            loadingOverlay.visibility = View.GONE
-            result.onSuccess { bmp ->
-                currentBitmap?.recycle()
-                currentBitmap = bmp
-                imageView.setImageBitmap(bmp)
-                errorText.visibility = View.GONE
-            }.onFailure { err ->
-                errorText.text = err.message ?: "Failed to load image"
-                errorText.visibility = View.VISIBLE
-            }
-        }
-    }
-
     private fun showVideoHudTransient(badgeText: String) {
         if (!isVideoMode || playerView.isControllerFullyVisible) return
         actionBadge.text = badgeText
@@ -348,39 +276,14 @@ class TvPlayerController(
     private fun releaseMediaOnly() {
         mainHandler.removeCallbacks(hideHudRunnable)
         mainHandler.removeCallbacks(progressTickRunnable)
-        imageLoadJob?.cancel()
-        imageLoadJob = null
 
         playerView.player = null
         exoPlayer?.release()
         exoPlayer = null
 
         imageView.setImageDrawable(null)
-        currentBitmap?.recycle()
-        currentBitmap = null
         loadingOverlay.visibility = View.GONE
         errorText.visibility = View.GONE
-    }
-
-    private fun decodeDownsampledBitmap(
-        bytes: ByteArray,
-        maxWidth: Int,
-        maxHeight: Int,
-    ): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sampleSize = 1
-        while ((bounds.outWidth / sampleSize) > maxWidth || (bounds.outHeight / sampleSize) > maxHeight) {
-            sampleSize *= 2
-        }
-
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
     }
 
     private fun formatDuration(ms: Long): String {

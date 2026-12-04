@@ -36,6 +36,9 @@ import com.triangle.app.ffi.NodeInfo
 import com.triangle.app.ffi.PeerInfo
 import com.triangle.app.ffi.TriangleNative
 import com.triangle.app.ffi.VideoFormats
+import com.triangle.app.library.LibraryFolder
+import com.triangle.app.library.LibraryManager
+import com.triangle.app.library.LibraryNodeBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -89,7 +92,7 @@ data class TriangleUiState(
     val ramBufferMb: Int = 64,
     val playVideoInBackground: Boolean = false,
     val runInBackground: Boolean = false,
-    val statusMessage: String? = null,
+    val libraryFolders: List<LibraryFolder> = emptyList(),
 )
 
 class TriangleService : Service() {
@@ -122,6 +125,30 @@ class TriangleService : Service() {
         capacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    private lateinit var libraryManager: LibraryManager
+    private val libraryBridge = object : LibraryNodeBridge {
+        override fun isNodeRunning(): Boolean = nodeHandle != 0L
+
+        override suspend fun localCatalogInfohashes(): Set<String> =
+            withNodeRead { handle ->
+                runCatching {
+                    MediaItem.listFromJson(TriangleNative.nativeLocalCatalog(handle))
+                        .map { it.infohash }
+                        .toSet()
+                }.getOrDefault(emptySet())
+            } ?: emptySet()
+
+        override suspend fun shareDocument(uri: Uri, displayName: String, mimeType: String): String? =
+            shareMutex.withLock {
+                withNodeRead { handle ->
+                    shareUriWithMetadataLocked(handle, uri, displayName, mimeType)?.infohash
+                }
+            }
+
+        override suspend fun unshareInfohash(infohash: String) {
+            unshareMediaSync(infohash)
+        }
+    }
     private val telemetryForwarder = TelemetryForwarder {
         withNodeRead { handle ->
             TriangleNative.nativeDrainTelemetryEvents(handle)
@@ -163,6 +190,10 @@ class TriangleService : Service() {
             startForegroundCompat()
         }
         loadPersistedSettings()
+        libraryManager = LibraryManager(applicationContext) { level, subsystem, message, details ->
+            telemetryForwarder.record(level, subsystem, message, details)
+        }
+        _uiState.update { it.copy(libraryFolders = libraryManager.folders.value) }
         telemetryForwarder.start()
         serviceScope.launch {
             ensureNodeStartedAndPolling()
@@ -199,12 +230,19 @@ class TriangleService : Service() {
     }
 
     private suspend fun ensureNodeStartedAndPolling() {
+        var shouldSyncLibrary = false
         nodeLifecycleMutex.withLock {
             if (nodeHandle == 0L) {
                 startNodeInternal()
+                shouldSyncLibrary = nodeHandle != 0L
             }
             if (pollJob?.isActive != true) {
                 startPolling()
+            }
+        }
+        if (shouldSyncLibrary) {
+            serviceScope.launch {
+                syncLibraryInternal()
             }
         }
     }
@@ -240,11 +278,14 @@ class TriangleService : Service() {
                     it.copy(
                         nodeInfo = info,
                         sharingEnabled = info.sharingEnabled,
-                        statusMessage = null,
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message ?: "Failed to toggle sharing") }
+                telemetryForwarder.record(
+                    level = "error",
+                    subsystem = "system",
+                    message = "Failed to toggle sharing: ${err.message}",
+                )
             }
         }
     }
@@ -359,7 +400,7 @@ class TriangleService : Service() {
     fun shareContentUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         serviceScope.launch {
-            _uiState.update { it.copy(isBusy = true, statusMessage = null) }
+            _uiState.update { it.copy(isBusy = true) }
             shareMutex.withLock {
                 var nodeMissing = false
                 val catalog = withNodeRead { handle ->
@@ -374,7 +415,13 @@ class TriangleService : Service() {
                     null
                 }
                 if (nodeMissing) {
-                    _uiState.update { it.copy(isBusy = false, statusMessage = "Node is not running") }
+                    telemetryForwarder.record(
+                        level = "error",
+                        subsystem = "share",
+                        message = "Cannot share files: TriangleNode is not running",
+                        details = mapOf("count" to uris.size.toString()),
+                    )
+                    _uiState.update { it.copy(isBusy = false) }
                 } else {
                     _uiState.update { it.copy(isBusy = false, localCatalog = catalog.orEmpty()) }
                 }
@@ -384,27 +431,55 @@ class TriangleService : Service() {
 
     private fun shareSingleUriLocked(handle: Long, uri: Uri) {
         val (displayName, rawMime) = resolveUriMetadata(uri)
+        shareUriWithMetadataLocked(handle, uri, displayName, rawMime)
+    }
+
+    private fun shareUriWithMetadataLocked(
+        handle: Long,
+        uri: Uri,
+        displayName: String,
+        rawMime: String?,
+    ): MediaItem? {
         if (!VideoFormats.isSupportedShareCandidate(displayName, rawMime)) {
-            _uiState.update {
-                it.copy(statusMessage = "Only supported video files can be shared ($displayName)")
-            }
-            return
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            telemetryForwarder.record(
+                level = "error",
+                subsystem = "share",
+                message = "Rejected unsupported file share: $displayName",
+                details = mapOf(
+                    "filename" to displayName,
+                    "extension" to ext,
+                    "mime" to (rawMime ?: ""),
+                    "reason" to "unsupported_video_format",
+                ),
+            )
+            return null
         }
         val mimeType = VideoFormats.resolveMimeType(displayName, rawMime)
 
         val pfd = try {
             contentResolver.openFileDescriptor(uri, "r")
         } catch (e: Exception) {
-            _uiState.update { it.copy(statusMessage = "Cannot open file: ${e.message}") }
-            return
+            telemetryForwarder.record(
+                level = "error",
+                subsystem = "share",
+                message = "Cannot open file $displayName: ${e.message}",
+                details = mapOf("filename" to displayName, "uri" to uri.toString()),
+            )
+            return null
         }
 
         if (pfd == null) {
-            _uiState.update { it.copy(statusMessage = "Cannot open file descriptor for $displayName") }
-            return
+            telemetryForwarder.record(
+                level = "error",
+                subsystem = "share",
+                message = "Cannot open file descriptor for $displayName",
+                details = mapOf("filename" to displayName, "uri" to uri.toString()),
+            )
+            return null
         }
 
-        try {
+        return try {
             val fdPath = "/proc/self/fd/${pfd.fd}"
             Log.i(TAG, "Sharing uri=$uri fdPath=$fdPath title=$displayName mime=$mimeType")
             val itemJson = TriangleNative.nativeShareLocalFile(
@@ -419,37 +494,97 @@ class TriangleService : Service() {
             if (previous != null && previous !== pfd) {
                 runCatching { previous.close() }
             }
+            item
         } catch (e: Exception) {
             Log.e(TAG, "Share failed for $uri", e)
             runCatching { pfd.close() }
-            _uiState.update { it.copy(statusMessage = "Share failed: ${e.message}") }
+            telemetryForwarder.record(
+                level = "error",
+                subsystem = "share",
+                message = "Share failed for $displayName: ${e.message}",
+                details = mapOf("filename" to displayName, "mime" to mimeType),
+            )
+            null
         }
     }
 
     fun unshareMedia(infohash: String) {
         serviceScope.launch {
-            shareMutex.withLock {
-                withNodeRead { handle ->
-                    runCatching {
-                        TriangleNative.nativeUnshareMedia(handle, infohash)
-                    }.onFailure { err ->
-                        _uiState.update { it.copy(statusMessage = err.message ?: "Unshare failed") }
-                    }
-                    sharedFds.remove(infohash.lowercase())?.let { pfd ->
-                        runCatching { pfd.close() }
-                    }
-                    val catalog = runCatching {
-                        MediaItem.listFromJson(TriangleNative.nativeLocalCatalog(handle))
-                    }.getOrDefault(emptyList())
-                    _uiState.update { it.copy(localCatalog = catalog) }
+            unshareMediaSync(infohash)
+        }
+    }
+
+    private suspend fun unshareMediaSync(infohash: String) {
+        shareMutex.withLock {
+            withNodeRead { handle ->
+                runCatching {
+                    TriangleNative.nativeUnshareMedia(handle, infohash)
+                }.onFailure { err ->
+                    telemetryForwarder.record(
+                        level = "error",
+                        subsystem = "share",
+                        message = "Unshare failed for $infohash: ${err.message}",
+                        details = mapOf("infohash" to infohash),
+                    )
                 }
+                sharedFds.remove(infohash.lowercase())?.let { pfd ->
+                    runCatching { pfd.close() }
+                }
+                val catalog = runCatching {
+                    MediaItem.listFromJson(TriangleNative.nativeLocalCatalog(handle))
+                }.getOrDefault(emptyList())
+                _uiState.update { it.copy(localCatalog = catalog) }
             }
+        }
+    }
+
+    fun addLibraryFolder(treeUri: Uri) {
+        serviceScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            try {
+                libraryManager.addFolder(treeUri, libraryBridge)
+                refreshCatalogAndLibraryUiState()
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    fun removeLibraryFolder(treeUri: String) {
+        serviceScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            try {
+                libraryManager.removeFolder(treeUri, libraryBridge)
+                refreshCatalogAndLibraryUiState()
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    private suspend fun syncLibraryInternal() {
+        libraryManager.syncLibrary(libraryBridge)
+        refreshCatalogAndLibraryUiState()
+    }
+
+    private fun refreshCatalogAndLibraryUiState() {
+        val folders = libraryManager.folders.value
+        val catalog = withNodeRead { handle ->
+            runCatching {
+                MediaItem.listFromJson(TriangleNative.nativeLocalCatalog(handle))
+            }.getOrDefault(emptyList())
+        }
+        _uiState.update { state ->
+            state.copy(
+                libraryFolders = folders,
+                localCatalog = catalog ?: state.localCatalog,
+            )
         }
     }
 
     fun openStream(entry: FeedEntry) {
         serviceScope.launch {
-            _uiState.update { it.copy(isBusy = true, statusMessage = null) }
+            _uiState.update { it.copy(isBusy = true) }
             val result = withNodeRead { handle ->
                 runCatching {
                     TriangleNative.nativePrepareStream(
@@ -460,7 +595,16 @@ class TriangleService : Service() {
                 }
             }
             if (result == null) {
-                _uiState.update { it.copy(isBusy = false, statusMessage = "Node is not running") }
+                telemetryForwarder.record(
+                    level = "error",
+                    subsystem = "stream",
+                    message = "Cannot open stream: TriangleNode is not running",
+                    details = mapOf(
+                        "infohash" to entry.item.infohash,
+                        "title" to entry.item.title,
+                    ),
+                )
+                _uiState.update { it.copy(isBusy = false) }
                 return@launch
             }
             result.onSuccess { url ->
@@ -499,7 +643,6 @@ class TriangleService : Service() {
                 _uiState.update {
                     it.copy(
                         isBusy = false,
-                        statusMessage = "Stream failed: ${err.message}",
                     )
                 }
             }
@@ -527,13 +670,15 @@ class TriangleService : Service() {
                     TriangleNative.nativeStopStream(handle, infohash)
                 }.onFailure { err ->
                     Log.w(TAG, "nativeStopStream failed for $infohash: ${err.message}")
+                    telemetryForwarder.record(
+                        level = "error",
+                        subsystem = "stream",
+                        message = "Failed to stop stream $infohash: ${err.message}",
+                        details = mapOf("infohash" to infohash),
+                    )
                 }
             }
         }
-    }
-
-    fun clearStatusMessage() {
-        _uiState.update { it.copy(statusMessage = null) }
     }
 
     fun refreshNow() {
@@ -541,6 +686,7 @@ class TriangleService : Service() {
         serviceScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
+                syncLibraryInternal()
                 withNodeRead { handle ->
                     runCatching { TriangleNative.nativeRefreshDiscovery(handle) }
                 }
@@ -597,7 +743,6 @@ class TriangleService : Service() {
                         sharingEnabled = info.sharingEnabled,
                         ramBufferMb = ramBufferMb,
                         ramCapacityBytes = ramCapacityBytes,
-                        statusMessage = null,
                     )
                 }
             }.onFailure { err ->
@@ -609,7 +754,6 @@ class TriangleService : Service() {
                 _uiState.update {
                     it.copy(
                         isRunning = false,
-                        statusMessage = "Failed to start Triangle node: ${err.message}",
                     )
                 }
             }

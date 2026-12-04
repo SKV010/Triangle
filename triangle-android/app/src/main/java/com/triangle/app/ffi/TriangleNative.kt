@@ -23,8 +23,6 @@ object TriangleNative {
 
     external fun nativeUnshareMedia(handle: Long, infohash: String)
 
-    external fun nativeSetThumbnail(handle: Long, infohash: String, jpegBytes: ByteArray)
-
     external fun nativeSetMediaDuration(handle: Long, infohash: String, durationSecs: Long)
 
     external fun nativeLocalCatalog(handle: Long): String
@@ -34,12 +32,6 @@ object TriangleNative {
     external fun nativeRefreshDiscovery(handle: Long)
 
     external fun nativeFetchPeerCatalog(handle: Long, nodeId: String): String
-
-    external fun nativeFetchPeerThumbnail(
-        handle: Long,
-        nodeId: String,
-        infohash: String,
-    ): ByteArray?
 
     external fun nativePrepareStream(
         handle: Long,

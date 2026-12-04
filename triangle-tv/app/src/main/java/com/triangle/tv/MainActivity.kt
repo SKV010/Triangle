@@ -267,52 +267,18 @@ class MainActivity : ComponentActivity() {
                 KeyEvent.KEYCODE_CHANNEL_UP,
                 KeyEvent.KEYCODE_PAGE_UP,
                 -> {
-                    stepPlayback(delta = 1, imagesOnly = false)
+                    stepPlayback(delta = 1)
                     return true
                 }
 
                 KeyEvent.KEYCODE_CHANNEL_DOWN,
                 KeyEvent.KEYCODE_PAGE_DOWN,
                 -> {
-                    stepPlayback(delta = -1, imagesOnly = false)
+                    stepPlayback(delta = -1)
                     return true
                 }
             }
             return false
-        }
-
-        if (playerController.isImageMode) {
-            when (keyCode) {
-                KeyEvent.KEYCODE_BACK,
-                KeyEvent.KEYCODE_MEDIA_STOP,
-                -> {
-                    exitPlayer()
-                    return true
-                }
-
-                KeyEvent.KEYCODE_DPAD_CENTER,
-                KeyEvent.KEYCODE_ENTER,
-                -> {
-                    playerController.toggleImageHud()
-                    return true
-                }
-
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_CHANNEL_DOWN,
-                KeyEvent.KEYCODE_PAGE_DOWN,
-                -> {
-                    stepPlayback(delta = -1, imagesOnly = true)
-                    return true
-                }
-
-                KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_CHANNEL_UP,
-                KeyEvent.KEYCODE_PAGE_UP,
-                -> {
-                    stepPlayback(delta = 1, imagesOnly = true)
-                    return true
-                }
-            }
         }
         return false
     }
@@ -324,13 +290,9 @@ class MainActivity : ComponentActivity() {
         engine.openStream(entry)
     }
 
-    private fun stepPlayback(delta: Int, imagesOnly: Boolean) {
+    private fun stepPlayback(delta: Int) {
         val active = latestState.activeStream ?: return
-        val list = if (imagesOnly) {
-            latestState.feedEntries.filter { it.item.mediaType == MediaType.Image }
-        } else {
-            latestState.feedEntries
-        }
+        val list = latestState.feedEntries
         if (list.size <= 1) return
 
         val idx = list.indexOfFirst { it.stableKey == active.entry.stableKey }

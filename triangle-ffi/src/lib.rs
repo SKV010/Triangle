@@ -2,8 +2,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Once};
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{JNI_FALSE, jboolean, jbyteArray, jlong, jstring};
+use jni::objects::{JClass, JString};
+use jni::sys::{JNI_FALSE, jboolean, jlong, jstring};
 use serde::{Deserialize, Serialize};
 use triangle_core::{
     DEFAULT_RAM_BUFFER_BYTES, LogPlatform, MediaItem, MediaType, NodeConfig, PeerInfo, SwarmStats,
@@ -342,28 +342,6 @@ pub extern "system" fn Java_com_triangle_app_ffi_TriangleNative_nativeShareLocal
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_triangle_app_ffi_TriangleNative_nativeSetThumbnail<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-    infohash: JString<'local>,
-    jpeg_bytes: JByteArray<'local>,
-) {
-    run_jni_unit(&mut env, |env| {
-        let h = borrow_handle(handle)?;
-        let infohash = read_required_string(env, &infohash, "infohash")?;
-        if jpeg_bytes.is_null() {
-            return Err("jpegBytes must not be null".to_owned());
-        }
-        let bytes = env
-            .convert_byte_array(&jpeg_bytes)
-            .map_err(|e| format!("failed to read jpegBytes: {e}"))?;
-        h.node.set_thumbnail(infohash, bytes);
-        Ok(())
-    });
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_triangle_app_ffi_TriangleNative_nativeSetMediaDuration<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
@@ -444,43 +422,6 @@ pub extern "system" fn Java_com_triangle_app_ffi_TriangleNative_nativeFetchPeerC
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&items).map_err(|e| format!("failed to serialize peer catalog: {e}"))
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_triangle_app_ffi_TriangleNative_nativeFetchPeerThumbnail<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-    node_id: JString<'local>,
-    infohash: JString<'local>,
-) -> jbyteArray {
-    let res = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Vec<u8>>, String> {
-        let h = borrow_handle(handle)?;
-        let node_id = read_required_string(&mut env, &node_id, "nodeId")?;
-        let infohash = read_required_string(&mut env, &infohash, "infohash")?;
-        h.runtime
-            .block_on(h.node.fetch_peer_thumbnail(node_id, infohash))
-            .map_err(|e| e.to_string())
-    }));
-
-    match res {
-        Ok(Ok(Some(bytes))) => match env.byte_array_from_slice(&bytes) {
-            Ok(arr) => arr.into_raw(),
-            Err(e) => {
-                throw_runtime_exception(&mut env, &format!("failed to allocate byte array: {e}"));
-                std::ptr::null_mut()
-            }
-        },
-        Ok(Ok(None)) => std::ptr::null_mut(),
-        Ok(Err(err)) => {
-            throw_runtime_exception(&mut env, &err);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            throw_runtime_exception(&mut env, "panic inside nativeFetchPeerThumbnail");
-            std::ptr::null_mut()
-        }
-    }
 }
 
 #[unsafe(no_mangle)]

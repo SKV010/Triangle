@@ -75,12 +75,16 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,8 +92,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -131,6 +133,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -139,6 +142,7 @@ import com.triangle.app.ffi.FeedEntry
 import com.triangle.app.ffi.MediaItem
 import com.triangle.app.ffi.formatBytes
 import com.triangle.app.ffi.formatDuration
+import com.triangle.app.library.LibraryFolder
 import com.triangle.app.service.TriangleUiState
 import com.triangle.app.thumbnail.ThumbnailManager
 import com.triangle.app.thumbnail.VideoThumbnail
@@ -160,11 +164,12 @@ fun TriangleScreen(
     },
     onSelectPeer: (String?) -> Unit,
     onAddFilesClick: () -> Unit,
+    onAddLibraryFolder: () -> Unit = {},
+    onRemoveLibraryFolder: (String) -> Unit = {},
     onUnshareMedia: (String) -> Unit,
     onOpenMedia: (FeedEntry) -> Unit,
     onClosePlayer: () -> Unit,
     onRefresh: () -> Unit,
-    onDismissStatus: () -> Unit,
     onPlayerTelemetry: (level: String, subsystem: String, message: String, details: Map<String, String>) -> Unit = { _, _, _, _ -> },
 ) {
     val activeStream = state.activeStream
@@ -198,7 +203,6 @@ fun TriangleScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showOnStreamCenter by remember { mutableStateOf(false) }
     var refreshTapNonce by remember { mutableIntStateOf(0) }
-    val snackbarHostState = remember { SnackbarHostState() }
     val gridState = rememberLazyGridState()
     var fabVisible by remember { mutableStateOf(true) }
     val haptic = LocalHapticFeedback.current
@@ -206,14 +210,6 @@ fun TriangleScreen(
 
     if (showOnStreamCenter) {
         BackHandler { showOnStreamCenter = false }
-    }
-
-    LaunchedEffect(state.statusMessage) {
-        val msg = state.statusMessage
-        if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
-            onDismissStatus()
-        }
     }
 
     LaunchedEffect(gridState, showOnStreamCenter) {
@@ -238,7 +234,6 @@ fun TriangleScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             containerColor = TriangleColors.OledBlack,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             AnimatedContent(
                 targetState = showOnStreamCenter,
@@ -573,31 +568,85 @@ fun TriangleScreen(
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 20.dp, bottom = 24.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(TriangleColors.FabContainer)
-                                    .border(
-                                        width = 1.dp,
-                                        color = TriangleColors.DividerSubtle,
-                                        shape = RoundedCornerShape(16.dp),
+                            var showAddMenu by remember { mutableStateOf(false) }
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(TriangleColors.FabContainer)
+                                        .border(
+                                            width = 1.dp,
+                                            color = TriangleColors.DividerSubtle,
+                                            shape = RoundedCornerShape(16.dp),
+                                        )
+                                        .combinedClickable(
+                                            onClick = { showAddMenu = true },
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                showOnStreamCenter = true
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "Add videos or library folder (hold for On Stream)",
+                                        tint = TriangleColors.TextPrimary,
+                                        modifier = Modifier.size(28.dp),
                                     )
-                                    .combinedClickable(
-                                        onClick = onAddFilesClick,
-                                        onLongClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            showOnStreamCenter = true
+                                }
+
+                                DropdownMenu(
+                                    expanded = showAddMenu,
+                                    onDismissRequest = { showAddMenu = false },
+                                    offset = DpOffset(x = 0.dp, y = (-8).dp),
+                                    containerColor = Color(0xFF161616),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Share Video Files",
+                                                color = Color.White,
+                                                fontSize = 14.sp,
+                                            )
                                         },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Share videos (hold for On Stream)",
-                                    tint = TriangleColors.TextPrimary,
-                                    modifier = Modifier.size(28.dp),
-                                )
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.VideoFile,
+                                                contentDescription = null,
+                                                tint = Color(0xFFD0D0D0),
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAddMenu = false
+                                            onAddFilesClick()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Mount Library Folder",
+                                                color = Color.White,
+                                                fontSize = 14.sp,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.CreateNewFolder,
+                                                contentDescription = null,
+                                                tint = Color(0xFFD0D0D0),
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            showAddMenu = false
+                                            onAddLibraryFolder()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -628,6 +677,8 @@ fun TriangleScreen(
                 onDismiss = { showSettingsDialog = false },
                 onSaveSettings = onSaveSettings,
                 onSelectPeer = onSelectPeer,
+                onAddLibraryFolder = onAddLibraryFolder,
+                onRemoveLibraryFolder = onRemoveLibraryFolder,
             )
         }
     }
@@ -869,6 +920,8 @@ private fun FullScreenSettingsScreen(
     onDismiss: () -> Unit,
     onSaveSettings: (deviceName: String, ramBufferMb: Int, playVideoInBackground: Boolean, runInBackground: Boolean) -> Unit,
     onSelectPeer: (String?) -> Unit,
+    onAddLibraryFolder: () -> Unit,
+    onRemoveLibraryFolder: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -1081,6 +1134,69 @@ private fun FullScreenSettingsScreen(
                     }
                 }
 
+                // Library Section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Library",
+                            color = Color(0xFF8E8E8E),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onAddLibraryFolder)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Add Folder",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF161616))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (state.libraryFolders.isEmpty()) {
+                            Text(
+                                text = "No folders mounted",
+                                color = Color(0xFF8E8E8E),
+                                fontSize = 13.5.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            )
+                        } else {
+                            state.libraryFolders.forEach { folder ->
+                                LibraryFolderRow(
+                                    folder = folder,
+                                    onRemove = { onRemoveLibraryFolder(folder.treeUri) },
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Filter by Device Section
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -1116,6 +1232,58 @@ private fun FullScreenSettingsScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LibraryFolderRow(
+    folder: LibraryFolder,
+    onRemove: () -> Unit,
+) {
+    val countLabel = if (folder.videoCount == 1) "1 video" else "${folder.videoCount} videos"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Default.Folder,
+            contentDescription = null,
+            tint = Color(0xFFB0B0B0),
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = folder.displayName,
+                color = Color.White,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = countLabel,
+                color = Color(0xFF8E8E8E),
+                fontSize = 12.sp,
+                maxLines = 1,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+        IconButton(
+            onClick = onRemove,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Unmount ${folder.displayName}",
+                tint = Color(0xFF8E8E8E),
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }

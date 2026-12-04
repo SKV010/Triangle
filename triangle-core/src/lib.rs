@@ -16,9 +16,8 @@ use tokio::task::JoinHandle;
 
 pub use catalog::{
     BLOCKED_IMAGE_EXTENSIONS, MediaItem, MediaType, SUPPORTED_VIDEO_EXTENSIONS,
-    fetch_peer_thumbnail, infer_video_mime_from_name, infer_video_mime_type,
-    is_blocked_image_extension, is_supported_video_extension, is_supported_video_path,
-    is_valid_video_catalog_item,
+    infer_video_mime_from_name, infer_video_mime_type, is_blocked_image_extension,
+    is_supported_video_extension, is_supported_video_path, is_valid_video_catalog_item,
 };
 pub use discovery::PeerInfo;
 pub use error::TriangleError;
@@ -375,38 +374,12 @@ impl TriangleNode {
     pub async fn unshare_media(&self, infohash: String) -> Result<(), TriangleError> {
         self.catalog_state.remove_item(&infohash);
         self.catalog_state.remove_raw_source(&infohash);
-        self.catalog_state.remove_thumbnail(&infohash);
         self.swarm.remove_media(&infohash).await
-    }
-
-    /// Stores a `240x135` JPEG thumbnail in the node's 64-entry RAM cache for `GET /thumb/{infohash}`.
-    pub fn set_thumbnail(&self, infohash: String, jpeg_bytes: Vec<u8>) {
-        self.catalog_state.set_thumbnail(&infohash, jpeg_bytes);
     }
 
     /// Attaches a video duration (in seconds) to a shared catalog entry.
     pub fn set_media_duration(&self, infohash: String, duration_secs: u64) {
         self.catalog_state.set_media_duration(&infohash, duration_secs);
-    }
-
-    /// Reads a cached JPEG thumbnail from the node's RAM cache.
-    pub fn get_thumbnail(&self, infohash: &str) -> Option<Vec<u8>> {
-        self.catalog_state.get_thumbnail(infohash)
-    }
-
-    /// Fetches `GET /thumb/{infohash}` JPEG bytes from a discovered LAN peer (`3s` timeout).
-    pub async fn fetch_peer_thumbnail(
-        &self,
-        node_id: String,
-        infohash: String,
-    ) -> Result<Option<Vec<u8>>, TriangleError> {
-        let peer = self
-            .discovery
-            .get_peer(&node_id)
-            .ok_or_else(|| TriangleError::Discovery {
-                reason: format!("peer not found: {node_id}"),
-            })?;
-        fetch_peer_thumbnail(&peer.host, peer.catalog_port, &infohash).await
     }
 
     /// Returns the items currently registered in this node's local catalog.

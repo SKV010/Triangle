@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -43,6 +44,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -80,6 +82,8 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
@@ -299,6 +303,16 @@ fun VideoPlayerSheet(
     var seekOsdText by remember { mutableStateOf<String?>(null) }
     var seekOsdIsLeft by remember { mutableStateOf(false) }
     var seekOsdNonce by remember { mutableIntStateOf(0) }
+    var seekOsdAccumulatedSecs by remember { mutableIntStateOf(0) }
+    var lastSeekTapAtMs by remember { mutableLongStateOf(0L) }
+
+    val playerPrefs = remember(context) {
+        context.getSharedPreferences("triangle_prefs", Context.MODE_PRIVATE)
+    }
+    var autoplayEnabled by remember(playerPrefs) {
+        mutableStateOf(playerPrefs.getBoolean("autoplay_enabled", true))
+    }
+    val latestAutoplayEnabled by rememberUpdatedState(autoplayEnabled)
 
     var aspectOsdTitle by remember { mutableStateOf<String?>(null) }
     var aspectOsdNonce by remember { mutableIntStateOf(0) }
@@ -526,13 +540,13 @@ fun VideoPlayerSheet(
                         sleepEndOfVideo = false
                         exoPlayer.pause()
                         isPlaying = false
-                    } else if (repeatMode == VlcRepeatMode.ALL && queue.isNotEmpty()) {
-                        val nextIdx = if (currentQueueIndex in 0 until queue.lastIndex) {
-                            currentQueueIndex + 1
-                        } else {
-                            0
-                        }
-                        onSelectQueueItem(queue[nextIdx])
+                    } else if (latestAutoplayEnabled && currentQueueIndex in 0 until queue.lastIndex) {
+                        onSelectQueueItem(queue[currentQueueIndex + 1])
+                    } else if (latestAutoplayEnabled && repeatMode == VlcRepeatMode.ALL && queue.isNotEmpty()) {
+                        onSelectQueueItem(queue[0])
+                    } else {
+                        exoPlayer.playWhenReady = false
+                        isPlaying = false
                     }
                 }
             }
@@ -610,6 +624,7 @@ fun VideoPlayerSheet(
                         "url" to stream.streamUrl,
                     ),
                 )
+                onClose()
             }
         }
         exoPlayer.addListener(listener)
@@ -736,8 +751,9 @@ fun VideoPlayerSheet(
 
     LaunchedEffect(seekOsdNonce) {
         if (seekOsdNonce > 0) {
-            delay(700L)
+            delay(750L)
             seekOsdText = null
+            seekOsdAccumulatedSecs = 0
         }
     }
 
@@ -785,7 +801,7 @@ fun VideoPlayerSheet(
         currentPosMs = targetMs
     }
 
-    fun seekBy(deltaMs: Long) {
+    fun seekBy(deltaMs: Long, displaySecs: Int = 10) {
         if (playerError != null || durationMs <= 0L) return
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         val base = when {
@@ -796,8 +812,20 @@ fun VideoPlayerSheet(
         val target = if (dur > 0L) (base + deltaMs).coerceIn(0L, dur) else (base + deltaMs).coerceAtLeast(0L)
         performSeek(target)
         seekOsdIsLeft = deltaMs < 0L
-        seekOsdText = if (deltaMs < 0L) "-10s" else "+10s"
+        seekOsdText = if (deltaMs < 0L) "-${displaySecs}s" else "+${displaySecs}s"
         seekOsdNonce++
+    }
+
+    fun triggerDoubleTapSeek(isForward: Boolean) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val sameDirection = (seekOsdIsLeft == !isForward) &&
+            (nowMs - lastSeekTapAtMs) <= 800L &&
+            seekOsdAccumulatedSecs > 0
+        val nextSecs = if (sameDirection) seekOsdAccumulatedSecs + 10 else 10
+        lastSeekTapAtMs = nowMs
+        seekOsdIsLeft = !isForward
+        seekOsdAccumulatedSecs = nextSecs
+        seekBy(if (isForward) 10_000L else -10_000L, displaySecs = nextSecs)
     }
 
     Box(
@@ -856,19 +884,28 @@ fun VideoPlayerSheet(
                         )
                     } else {
                         detectTapGestures(
-                            onTap = {
+                            onTap = { offset ->
                                 if (activeOverlay != VlcOverlay.NONE) {
                                     activeOverlay = VlcOverlay.NONE
                                 } else {
-                                    hudVisible = !hudVisible
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    val ratio = offset.x / size.width.toFloat().coerceAtLeast(1f)
+                                    val inRapidSeekWindow = seekOsdText != null &&
+                                        (nowMs - lastSeekTapAtMs) <= 800L &&
+                                        (ratio < 0.35f || ratio > 0.65f)
+                                    if (inRapidSeekWindow) {
+                                        triggerDoubleTapSeek(isForward = ratio > 0.65f)
+                                    } else {
+                                        hudVisible = !hudVisible
+                                    }
                                 }
                             },
                             onDoubleTap = { offset ->
                                 if (activeOverlay != VlcOverlay.NONE) return@detectTapGestures
-                                if (offset.x < size.width / 2f) {
-                                    seekBy(-10_000L)
-                                } else {
-                                    seekBy(10_000L)
+                                val ratio = offset.x / size.width.toFloat().coerceAtLeast(1f)
+                                when {
+                                    ratio < 0.35f -> triggerDoubleTapSeek(isForward = false)
+                                    ratio > 0.65f -> triggerDoubleTapSeek(isForward = true)
                                 }
                             },
                         )
@@ -1007,48 +1044,22 @@ fun VideoPlayerSheet(
             )
         }
 
-        playerError?.let { err ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 32.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(VlcSheetBg)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-            ) {
-                Text(
-                    text = err,
-                    color = Color(0xFFFF5252),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                )
-            }
-        }
-
-        // 4. Double-tap seek OSD (-10s / +10s)
+        // 4. YouTube-style double-tap seek OSD (-10s / +10s with ripple arc & 3 chevrons)
         AnimatedVisibility(
             visible = seekOsdText != null,
-            enter = fadeIn(tween(120)),
+            enter = fadeIn(tween(140)),
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(if (seekOsdIsLeft) Alignment.CenterStart else Alignment.CenterEnd)
-                .padding(horizontal = 72.dp),
+                .fillMaxHeight()
+                .fillMaxWidth(0.38f),
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Color(0x99000000))
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = seekOsdText ?: "",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            YouTubeSeekOverlay(
+                isLeft = seekOsdIsLeft,
+                text = seekOsdText ?: "",
+                nonce = seekOsdNonce,
+                modifier = Modifier.fillMaxSize(),
+            )
         }
 
         // 5. Aspect ratio centered OSD card ("Fit screen" + "Long tap for more options")
@@ -1582,6 +1593,7 @@ fun VideoPlayerSheet(
                 QuickSettingsOverlay(
                     aspectMode = aspectMode,
                     playbackSpeed = playbackSpeed,
+                    autoplayEnabled = autoplayEnabled,
                     tracks = currentTracks,
                     isTextDisabled = isTextDisabled,
                     isLandscape = isLandscapeOverlay,
@@ -1591,6 +1603,10 @@ fun VideoPlayerSheet(
                     onSelectSpeed = { spd ->
                         playbackSpeed = spd
                         exoPlayer.setPlaybackSpeed(spd)
+                    },
+                    onSelectAutoplay = { enabled ->
+                        autoplayEnabled = enabled
+                        playerPrefs.edit().putBoolean("autoplay_enabled", enabled).apply()
                     },
                     onSelectSubtitle = { groupIndex, trackIndex ->
                         if (groupIndex < 0) {
@@ -1611,6 +1627,19 @@ fun VideoPlayerSheet(
                                 .build()
                         }
                     },
+                    onSelectAudio = { groupIndex, trackIndex ->
+                        val group = currentTracks.groups.getOrNull(groupIndex)
+                            ?: return@QuickSettingsOverlay
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                            .setOverrideForType(
+                                TrackSelectionOverride(group.mediaTrackGroup, trackIndex),
+                            )
+                            .build()
+                    },
+                    onTabChanged = { hudVisible = true },
                 )
             }
         }
@@ -2551,20 +2580,94 @@ private fun SheetCheckRow(
 }
 
 @Composable
+private fun YouTubeSeekOverlay(
+    isLeft: Boolean,
+    text: String,
+    nonce: Int,
+    modifier: Modifier = Modifier,
+) {
+    var activeChevron by remember(nonce) { mutableIntStateOf(0) }
+    LaunchedEffect(nonce) {
+        while (true) {
+            for (step in 0..2) {
+                activeChevron = step
+                delay(160L)
+            }
+        }
+    }
+
+    val arcShape = if (isLeft) {
+        RoundedCornerShape(topEndPercent = 100, bottomEndPercent = 100)
+    } else {
+        RoundedCornerShape(topStartPercent = 100, bottomStartPercent = 100)
+    }
+
+    Box(
+        modifier = modifier
+            .clip(arcShape)
+            .background(Color.White.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy((-6).dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (i in 0..2) {
+                    val lit = if (isLeft) i == (2 - activeChevron) else i == activeChevron
+                    val alpha by animateFloatAsState(
+                        targetValue = if (lit) 1f else 0.32f,
+                        animationSpec = tween(140),
+                        label = "yt_seek_chevron_$i",
+                    )
+                    Icon(
+                        imageVector = if (isLeft) Icons.Default.ChevronLeft else Icons.Default.ChevronRight,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = alpha),
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = text,
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+private enum class QuickSettingsTrackTab(val title: String) {
+    SUBTITLES("Subtitles"),
+    AUDIO("Audio"),
+}
+
+@Composable
 private fun QuickSettingsOverlay(
     aspectMode: VlcAspectMode,
     playbackSpeed: Float,
+    autoplayEnabled: Boolean,
     tracks: Tracks,
     isTextDisabled: Boolean,
     isLandscape: Boolean,
     onSelectAspectMode: (VlcAspectMode) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onSelectAutoplay: (Boolean) -> Unit,
     onSelectSubtitle: (groupIndex: Int, trackIndex: Int) -> Unit,
+    onSelectAudio: (groupIndex: Int, trackIndex: Int) -> Unit,
+    onTabChanged: () -> Unit = {},
 ) {
     val activeColor = Color.White
     val inactiveColor = Color(0xFF8E8E8E)
     val labelColor = Color(0xFF8E8E8E)
+    var selectedTab by remember { mutableStateOf(QuickSettingsTrackTab.SUBTITLES) }
     val subtitleTracks = remember(tracks) { extractTrackOptions(tracks, C.TRACK_TYPE_TEXT) }
+    val audioTracks = remember(tracks) { extractTrackOptions(tracks, C.TRACK_TYPE_AUDIO) }
     val subOffSelected = isTextDisabled || subtitleTracks.none { it.isSelected }
 
     val settingsStack: @Composable (Modifier) -> Unit = { stackModifier ->
@@ -2574,13 +2677,13 @@ private fun QuickSettingsOverlay(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                 ) {},
-            verticalArrangement = Arrangement.spacedBy(22.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // Row 1: Size
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .height(40.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -2631,7 +2734,7 @@ private fun QuickSettingsOverlay(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .height(40.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -2669,31 +2772,116 @@ private fun QuickSettingsOverlay(
                     }
                 }
             }
+
+            // Row 3: Autoplay
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Autoplay",
+                    color = labelColor,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Normal,
+                    modifier = Modifier.width(88.dp),
+                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    listOf("On" to true, "Off" to false).forEach { (label, enabled) ->
+                        val selected = autoplayEnabled == enabled
+                        val optionColor by animateColorAsState(
+                            targetValue = if (selected) activeColor else inactiveColor,
+                            animationSpec = tween(140),
+                            label = "autoplay_option_color",
+                        )
+                        Text(
+                            text = label,
+                            color = optionColor,
+                            fontSize = 15.sp,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { onSelectAutoplay(enabled) }
+                                .padding(vertical = 4.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 
-    val subtitlesPanel: @Composable () -> Unit = {
+    val tracksPanel: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .widthIn(min = 176.dp, max = 230.dp)
-                .heightIn(max = 220.dp)
+                .height(152.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                ) {}
-                .padding(vertical = 8.dp),
+                ) {},
+            verticalArrangement = Arrangement.Top,
         ) {
-            Text(
-                text = "Subtitles",
-                color = labelColor,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Normal,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-            )
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                item(key = "quick_sub_off") {
+                QuickSettingsTrackTab.entries.forEach { tab ->
+                    val isTabSelected = selectedTab == tab
+                    val tabTextColor by animateColorAsState(
+                        targetValue = if (isTabSelected) activeColor else inactiveColor,
+                        animationSpec = tween(140),
+                        label = "quick_track_tab_text",
+                    )
+                    val underlineColor by animateColorAsState(
+                        targetValue = if (isTabSelected) activeColor else Color.Transparent,
+                        animationSpec = tween(140),
+                        label = "quick_track_tab_underline",
+                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(IntrinsicSize.Max)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable {
+                                selectedTab = tab
+                                onTabChanged()
+                            }
+                            .padding(vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = tab.title,
+                            color = tabTextColor,
+                            fontSize = 13.sp,
+                            fontWeight = if (isTabSelected) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                                .background(underlineColor, RoundedCornerShape(1.dp)),
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                if (selectedTab == QuickSettingsTrackTab.SUBTITLES) {
                     QuickSubtitleTrackRow(
                         label = "Off",
                         selected = subOffSelected,
@@ -2701,9 +2889,7 @@ private fun QuickSettingsOverlay(
                         inactiveColor = inactiveColor,
                         onClick = { onSelectSubtitle(-1, -1) },
                     )
-                }
-                if (subtitleTracks.isEmpty()) {
-                    item(key = "quick_sub_empty") {
+                    if (subtitleTracks.isEmpty()) {
                         Text(
                             text = "No embedded tracks",
                             color = Color(0xFF7A7A7A),
@@ -2713,19 +2899,38 @@ private fun QuickSettingsOverlay(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                         )
+                    } else {
+                        subtitleTracks.forEach { opt ->
+                            QuickSubtitleTrackRow(
+                                label = opt.label,
+                                selected = !isTextDisabled && opt.isSelected,
+                                activeColor = activeColor,
+                                inactiveColor = inactiveColor,
+                                onClick = { onSelectSubtitle(opt.groupIndex, opt.trackIndex) },
+                            )
+                        }
                     }
                 } else {
-                    items(
-                        items = subtitleTracks,
-                        key = { "quick_sub_${it.groupIndex}_${it.trackIndex}" },
-                    ) { opt ->
-                        QuickSubtitleTrackRow(
-                            label = opt.label,
-                            selected = !isTextDisabled && opt.isSelected,
-                            activeColor = activeColor,
-                            inactiveColor = inactiveColor,
-                            onClick = { onSelectSubtitle(opt.groupIndex, opt.trackIndex) },
+                    if (audioTracks.isEmpty()) {
+                        Text(
+                            text = "No embedded tracks",
+                            color = Color(0xFF7A7A7A),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                         )
+                    } else {
+                        audioTracks.forEach { opt ->
+                            QuickSubtitleTrackRow(
+                                label = opt.label,
+                                selected = opt.isSelected,
+                                activeColor = activeColor,
+                                inactiveColor = inactiveColor,
+                                onClick = { onSelectAudio(opt.groupIndex, opt.trackIndex) },
+                            )
+                        }
                     }
                 }
             }
@@ -2738,10 +2943,10 @@ private fun QuickSettingsOverlay(
                 .fillMaxWidth()
                 .padding(horizontal = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
             settingsStack(Modifier.widthIn(max = 440.dp))
-            subtitlesPanel()
+            tracksPanel()
         }
     } else {
         Column(
@@ -2752,7 +2957,7 @@ private fun QuickSettingsOverlay(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             settingsStack(Modifier.fillMaxWidth())
-            subtitlesPanel()
+            tracksPanel()
         }
     }
 }
@@ -2863,28 +3068,36 @@ private fun formatTrackLabel(format: Format, trackType: Int, index: Int): String
     val title = format.label?.takeIf { it.isNotBlank() }
     val codecHint = if (trackType == C.TRACK_TYPE_AUDIO) {
         when (format.sampleMimeType) {
-            "audio/eac3" -> "DDP"
+            "audio/eac3" -> "EAC3"
             "audio/ac3" -> "AC-3"
             "audio/vnd.dts", "audio/vnd.dts.hd" -> "DTS"
             "audio/true-hd" -> "TrueHD"
             "audio/mp4a-latm" -> "AAC"
             "audio/opus" -> "Opus"
             "audio/flac" -> "FLAC"
+            "audio/mpeg" -> "MP3"
             else -> null
         }
     } else {
         null
     }
 
-    val descriptor = when {
-        lang != null && title != null && !title.equals(lang, ignoreCase = true) -> "$lang - $title"
+    val baseDescriptor = when {
+        lang != null && title != null && !title.equals(lang, ignoreCase = true) -> "$lang · $title"
         lang != null -> lang
         title != null -> title
+        else -> null
+    }
+    val descriptor = when {
+        baseDescriptor != null && codecHint != null -> "$baseDescriptor ($codecHint)"
+        baseDescriptor != null -> baseDescriptor
         codecHint != null -> codecHint
         else -> null
     }
     return if (descriptor != null) {
-        "Track $index - [$descriptor]"
+        "Track $index · $descriptor"
+    } else if (trackType == C.TRACK_TYPE_AUDIO) {
+        "Audio Track $index"
     } else {
         "Track $index"
     }

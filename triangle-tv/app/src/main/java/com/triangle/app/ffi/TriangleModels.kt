@@ -52,12 +52,10 @@ data class NodeInfo(
 }
 
 enum class MediaType(val wireName: String) {
-    Video("Video"),
-    Image("Image");
+    Video("Video");
 
     companion object {
-        fun fromWire(value: String): MediaType =
-            if (value.equals("Image", ignoreCase = true)) Image else Video
+        fun fromWire(value: String): MediaType = Video
     }
 }
 
@@ -191,5 +189,5 @@ fun extractFormatLabel(item: MediaItem): String {
     if (slash >= 0 && slash < item.mimeType.length - 1) {
         return item.mimeType.substring(slash + 1).uppercase(Locale.US)
     }
-    return if (item.mediaType == MediaType.Image) "IMAGE" else "VIDEO"
+    return "VIDEO"
 }

@@ -46,12 +46,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val supportedPickerMimeTypes = arrayOf(
+        "video/mp4",
+        "video/x-matroska",
+        "video/webm",
+        "video/quicktime",
+        "video/mp2t",
+        "video/ogg",
+        "application/ogg",
+        "video/3gpp",
+        "video/3gpp2",
+    )
+
     private val safPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         android.util.Log.i("TriangleMain", "SAF picker returned ${uris.size} uris: $uris")
         if (uris.isNotEmpty()) {
             serviceState?.shareContentUris(uris)
+        }
+    }
+
+    private val folderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        android.util.Log.i("TriangleMain", "Folder picker returned treeUri=$treeUri")
+        if (treeUri != null) {
+            serviceState?.addLibraryFolder(treeUri)
         }
     }
 
@@ -99,13 +120,18 @@ class MainActivity : ComponentActivity() {
                     },
                     onSelectPeer = { svc?.selectPeerFilter(it) },
                     onAddFilesClick = {
-                        safPickerLauncher.launch(arrayOf("video/*"))
+                        safPickerLauncher.launch(supportedPickerMimeTypes)
+                    },
+                    onAddLibraryFolder = {
+                        folderPickerLauncher.launch(null)
+                    },
+                    onRemoveLibraryFolder = { treeUri ->
+                        svc?.removeLibraryFolder(treeUri)
                     },
                     onUnshareMedia = { svc?.unshareMedia(it) },
                     onOpenMedia = { svc?.openStream(it) },
                     onClosePlayer = { svc?.closeStream() },
                     onRefresh = { svc?.refreshNow() },
-                    onDismissStatus = { svc?.clearStatusMessage() },
                     onPlayerTelemetry = { level, subsystem, message, details ->
                         svc?.recordPlayerTelemetry(level, subsystem, message, details)
                     },

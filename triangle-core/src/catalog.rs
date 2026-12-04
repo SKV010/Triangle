@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,18 +30,6 @@ use crate::telemetry::{LogEvent, LogLevel, LogSubsystem, TelemetryStore};
 pub const HEADER_BT_PORT: &str = "x-triangle-bt-port";
 /// Header set by PC HQ nodes advertising `/api/telemetry/logs` ingestion readiness.
 pub const HEADER_HQ_ROLE: &str = "x-triangle-hq";
-
-/// Maximum number of cached `240x135` JPEG thumbnails kept in RAM per node.
-pub const THUMB_CACHE_MAX_ENTRIES: usize = 64;
-
-/// Timeout for fetching a peer's `/thumb/{infohash}` JPEG over LAN HTTP.
-const THUMB_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
-
-#[derive(Default)]
-struct ThumbnailStore {
-    entries: HashMap<String, Vec<u8>>,
-    order: VecDeque<String>,
-}
 
 /// Cross-client video container extensions supported by both `libmpv` (PC) and Media3 (Android) (lowercase).
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
@@ -218,13 +206,12 @@ pub struct RawMediaSource {
     pub mime_type: String,
 }
 
-/// Shared catalog state backing the local node's `GET /catalog`, `GET /thumb/{infohash}`,
+/// Shared catalog state backing the local node's `GET /catalog`,
 /// `GET /raw/{id}`, and optional HQ telemetry ingestion (`POST /api/telemetry/logs`).
 #[derive(Clone)]
 pub struct CatalogState {
     items: Arc<RwLock<HashMap<String, MediaItem>>>,
     raw_sources: Arc<RwLock<HashMap<String, RawMediaSource>>>,
-    thumbs: Arc<RwLock<ThumbnailStore>>,
     sharing_enabled: Arc<AtomicBool>,
     bt_listen_port: u16,
     telemetry_store: Arc<RwLock<Option<Arc<TelemetryStore>>>>,
@@ -236,7 +223,6 @@ impl CatalogState {
         Self {
             items: Arc::new(RwLock::new(HashMap::new())),
             raw_sources: Arc::new(RwLock::new(HashMap::new())),
-            thumbs: Arc::new(RwLock::new(ThumbnailStore::default())),
             sharing_enabled: Arc::new(AtomicBool::new(sharing_enabled)),
             bt_listen_port,
             telemetry_store: Arc::new(RwLock::new(None)),
@@ -270,19 +256,6 @@ impl CatalogState {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
-    }
-
-    pub fn thumbnail_cache_bytes(&self) -> u64 {
-        self.thumbs
-            .read()
-            .map(|guard| {
-                guard
-                    .entries
-                    .values()
-                    .map(|v| u64::try_from(v.len()).unwrap_or(0))
-                    .sum()
-            })
-            .unwrap_or(0)
     }
 
     pub fn set_sharing_enabled(&self, enabled: bool) {
@@ -377,49 +350,6 @@ impl CatalogState {
         list.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.infohash.cmp(&b.infohash)));
         list
     }
-
-    pub fn set_thumbnail(&self, infohash: &str, jpeg_bytes: Vec<u8>) {
-        let key = infohash.trim().to_ascii_lowercase();
-        if key.is_empty() || jpeg_bytes.is_empty() {
-            return;
-        }
-        if let Ok(mut guard) = self.thumbs.write() {
-            guard.entries.insert(key.clone(), jpeg_bytes);
-            guard.order.retain(|k| k != &key);
-            guard.order.push_back(key);
-            while guard.entries.len() > THUMB_CACHE_MAX_ENTRIES {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    pub fn get_thumbnail(&self, infohash: &str) -> Option<Vec<u8>> {
-        let key = infohash.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return None;
-        }
-        self.thumbs
-            .read()
-            .ok()
-            .and_then(|guard| guard.entries.get(&key).cloned())
-    }
-
-    pub fn remove_thumbnail(&self, infohash: &str) -> bool {
-        let key = infohash.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            return false;
-        }
-        if let Ok(mut guard) = self.thumbs.write() {
-            guard.order.retain(|k| k != &key);
-            guard.entries.remove(&key).is_some()
-        } else {
-            false
-        }
-    }
 }
 
 const RAW_STREAM_CHUNK_SIZE: usize = 512 * 1024;
@@ -449,7 +379,7 @@ fn metadata_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Lightweight Axum HTTP server exposing `GET /catalog`, `GET /thumb/{infohash}`, and `GET /raw/{id}`.
+/// Lightweight Axum HTTP server exposing `GET /catalog` and `GET /raw/{id}`.
 pub struct CatalogServer {
     port: u16,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -482,7 +412,6 @@ impl CatalogServer {
 
         let router = Router::new()
             .route("/catalog", get(get_catalog_handler))
-            .route("/thumb/{infohash}", get(get_thumb_handler))
             .route("/raw/{id}", get(get_raw_handler).head(head_raw_handler))
             .route(
                 "/api/telemetry/logs",
@@ -592,54 +521,6 @@ async fn get_catalog_handler(
         );
         (StatusCode::OK, headers, Json(Vec::<MediaItem>::new()))
     }
-}
-
-fn build_thumb_response(bytes: Vec<u8>, duration_secs: Option<u64>) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-    if let Some(dur) = duration_secs.filter(|&d| d > 0)
-        && let Ok(val) = HeaderValue::from_str(&dur.to_string())
-    {
-        headers.insert(header::HeaderName::from_static("x-duration-secs"), val);
-    }
-    (StatusCode::OK, headers, bytes).into_response()
-}
-
-async fn get_thumb_handler(
-    AxumPath(infohash): AxumPath<String>,
-    State(state): State<CatalogState>,
-) -> impl IntoResponse {
-    if !state.is_sharing_enabled() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let key = infohash.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let started = Instant::now();
-
-    if let Some(bytes) = state.get_thumbnail(&key) {
-        let duration_secs = state.get_media_duration(&key);
-        let byte_len = bytes.len();
-        tracing::debug!(
-            subsystem = "catalog",
-            infohash = %key,
-            source = "cache_hit",
-            bytes = byte_len,
-            latency_ms = started.elapsed().as_millis() as u64,
-            duration_secs = ?duration_secs,
-            "served /thumb"
-        );
-        return build_thumb_response(bytes, duration_secs);
-    }
-
-    tracing::warn!(
-        subsystem = "catalog",
-        infohash = %key,
-        latency_ms = started.elapsed().as_millis() as u64,
-        "failed to serve /thumb"
-    );
-    StatusCode::NOT_FOUND.into_response()
 }
 
 fn raw_content_type(mime: &str) -> HeaderValue {
@@ -1227,71 +1108,6 @@ async fn get_raw_handler(
         .into_response()
 }
 
-/// Fetches `GET http://<host>:<port>/thumb/{infohash}` from a LAN peer (`8s` timeout).
-///
-/// Returns `Ok(None)` when the peer responds with `404 Not Found`.
-pub async fn fetch_peer_thumbnail(
-    host: &str,
-    port: u16,
-    infohash: &str,
-) -> Result<Option<Vec<u8>>, TriangleError> {
-    let key = infohash.trim().to_ascii_lowercase();
-    if host.trim().is_empty() || port == 0 || key.is_empty() {
-        return Err(TriangleError::InvalidConfig {
-            reason: "peer host, port, and infohash must be non-empty".to_owned(),
-        });
-    }
-
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let url = format!("http://{formatted_host}:{port}/thumb/{key}");
-    let resp = metadata_http_client()
-        .get(url)
-        .timeout(THUMB_FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| {
-            if err.is_timeout() {
-                TriangleError::Timeout
-            } else {
-                TriangleError::Catalog {
-                    reason: format!("thumbnail HTTP request failed: {err}"),
-                }
-            }
-        })?;
-
-    if resp.status() == StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !resp.status().is_success() {
-        return Err(TriangleError::Catalog {
-            reason: format!("peer thumbnail returned HTTP {}", resp.status()),
-        });
-    }
-
-    let body_bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| {
-            if err.is_timeout() {
-                TriangleError::Timeout
-            } else {
-                TriangleError::Catalog {
-                    reason: format!("failed to read thumbnail response body: {err}"),
-                }
-            }
-        })?
-        .to_vec();
-
-    if body_bytes.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(body_bytes))
-}
-
 pub(crate) struct PeerCatalogFetch {
     pub(crate) items: Vec<MediaItem>,
     pub(crate) bt_port: Option<u16>,
@@ -1433,41 +1249,6 @@ mod tests {
             .expect("fetch catalog when sharing disabled");
         assert!(items_off.is_empty());
         assert_eq!(bt_port_off, None);
-
-        server.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn thumb_endpoint_serves_cached_jpeg_and_caps_at_64() {
-        let state = CatalogState::new(true, 51413);
-
-        let mut server = CatalogServer::start(0, state.clone())
-            .await
-            .expect("start catalog server");
-        let port = server.port();
-
-        // Missing thumbnail returns None (404)
-        let missing = fetch_peer_thumbnail("127.0.0.1", port, "missinghash")
-            .await
-            .expect("fetch missing thumb");
-        assert_eq!(missing, None);
-
-        // Explicit cache insertion + 64-entry cap eviction
-        for i in 0..70_u32 {
-            state.set_thumbnail(&format!("hash_{i:02}"), vec![0xFF, 0xD8, i as u8, 0xD9]);
-        }
-        assert_eq!(state.get_thumbnail("hash_00"), None);
-        assert_eq!(
-            state.get_thumbnail("hash_69"),
-            Some(vec![0xFF, 0xD8, 69, 0xD9])
-        );
-
-        // Respects sharing toggle
-        state.set_sharing_enabled(false);
-        let disabled = fetch_peer_thumbnail("127.0.0.1", port, "hash_69")
-            .await
-            .expect("fetch thumb when sharing disabled");
-        assert_eq!(disabled, None);
 
         server.shutdown().await;
     }
