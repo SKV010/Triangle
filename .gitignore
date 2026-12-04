@@ -12,4 +12,5 @@ build/
 *.aab
 local.properties
 PROJECT_STATE.md
+GEMINI.md
 SUPPORTED_FORMATS.md
