@@ -28,6 +28,7 @@ import android.util.Size
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.triangle.app.MainActivity
+import com.triangle.app.duration.DurationManager
 import com.triangle.app.ffi.FeedEntry
 import com.triangle.app.ffi.MediaItem
 import com.triangle.app.ffi.MediaType
@@ -494,6 +495,13 @@ class TriangleService : Service() {
             if (previous != null && previous !== pfd) {
                 runCatching { previous.close() }
             }
+            serviceScope.launch {
+                DurationManager.resolve(applicationContext, item, uri, null) { hash, secs ->
+                    serviceScope.launch {
+                        updateLocalMediaDuration(hash, secs)
+                    }
+                }
+            }
             item
         } catch (e: Exception) {
             Log.e(TAG, "Share failed for $uri", e)
@@ -505,6 +513,25 @@ class TriangleService : Service() {
                 details = mapOf("filename" to displayName, "mime" to mimeType),
             )
             null
+        }
+    }
+
+    private suspend fun updateLocalMediaDuration(infohash: String, durationSecs: Long) {
+        if (durationSecs <= 0L) return
+        withNodeRead { handle ->
+            runCatching {
+                TriangleNative.nativeSetMediaDuration(handle, infohash, durationSecs)
+            }
+        }
+        _uiState.update { cur ->
+            val updated = cur.localCatalog.map { item ->
+                if (item.infohash.equals(infohash, ignoreCase = true)) {
+                    item.copy(durationSecs = durationSecs)
+                } else {
+                    item
+                }
+            }
+            cur.copy(localCatalog = updated)
         }
     }
 

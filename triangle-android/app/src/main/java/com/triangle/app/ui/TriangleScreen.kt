@@ -138,6 +138,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.triangle.app.R
+import com.triangle.app.duration.DurationManager
 import com.triangle.app.ffi.FeedEntry
 import com.triangle.app.ffi.MediaItem
 import com.triangle.app.ffi.formatBytes
@@ -691,8 +692,17 @@ private fun VideoGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val durationText = remember(entry.item.durationSecs) {
-        formatDuration(entry.item.durationSecs)
+    val context = LocalContext.current
+    val durationVersion = DurationManager.version
+    val resolvedDurationSecs = remember(entry.item.infohash, entry.item.durationSecs, durationVersion) {
+        entry.item.durationSecs?.takeIf { it > 0L }
+            ?: DurationManager.getCached(context, entry.item.infohash)
+    }
+    LaunchedEffect(entry.item.infohash, entry.item.durationSecs, remoteRawUrl) {
+        DurationManager.resolve(context, entry.item, null, remoteRawUrl)
+    }
+    val durationText = remember(resolvedDurationSecs) {
+        formatDuration(resolvedDurationSecs)
     }
 
     val interactionSource = remember { MutableInteractionSource() }
@@ -735,7 +745,7 @@ private fun VideoGridCard(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(5.dp))
                         .background(TriangleColors.DurationPillBg)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
@@ -743,7 +753,7 @@ private fun VideoGridCard(
                         text = durationText,
                         color = TriangleColors.TextPrimary,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }

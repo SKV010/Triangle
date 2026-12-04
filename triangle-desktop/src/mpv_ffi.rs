@@ -667,6 +667,71 @@ impl MpvLibrary {
         }
     }
 
+    /// Probes the media duration in whole seconds using `libmpv` with video/audio output disabled.
+    pub fn probe_duration_secs(&self, source: &str) -> Option<u64> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        unsafe {
+            let handle = self.create();
+            if handle.is_null() {
+                return None;
+            }
+            for &(k, v) in &[
+                ("vo", "null"),
+                ("vid", "no"),
+                ("aid", "no"),
+                ("sid", "no"),
+                ("ytdl", "no"),
+                ("cache", "no"),
+                ("cache-on-disk", "no"),
+                ("quiet", "yes"),
+                ("pause", "yes"),
+            ] {
+                if self.set_option_string(handle, k, v).is_err() {
+                    self.terminate_destroy(handle);
+                    return None;
+                }
+            }
+            if self.initialize(handle).is_err() {
+                self.terminate_destroy(handle);
+                return None;
+            }
+            if self
+                .command_async(handle, 1, &["loadfile", source, "replace"])
+                .is_err()
+            {
+                self.terminate_destroy(handle);
+                return None;
+            }
+
+            let mut result = None;
+            while std::time::Instant::now() < deadline {
+                let ev_ptr = self.wait_event(handle, 0.05);
+                if !ev_ptr.is_null() {
+                    let ev = &*ev_ptr;
+                    match ev.event_id {
+                        MPV_EVENT_END_FILE => break,
+                        MPV_EVENT_FILE_LOADED => {
+                            if let Some(dur) = self.get_property_double(handle, "duration")
+                                && dur.is_finite()
+                                && dur > 0.0
+                            {
+                                let secs = dur.round() as u64;
+                                if secs > 0 {
+                                    result = Some(secs);
+                                }
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            self.terminate_destroy(handle);
+            result
+        }
+    }
+
     pub unsafe fn render_report_swap(&self, ctx: *mut MpvRenderContext) {
         unsafe { (self.mpv_render_context_report_swap)(ctx) };
     }

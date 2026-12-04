@@ -1,5 +1,6 @@
 pub mod app;
 pub mod config;
+pub mod duration;
 pub mod library;
 pub mod log_buffer;
 pub mod mpv_ffi;

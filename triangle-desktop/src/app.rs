@@ -23,6 +23,7 @@ use crate::theme::{
     BORDER_CARD_HOVER, ERROR_RED, ONLINE_GREEN,
     SHARING_GREEN, SHARING_GREEN_HOVER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::duration::DurationManager;
 use crate::thumbnail::{self, ThumbnailManager};
 use crate::video_player::{
     PlayerViewContext, QueueAction, QueueViewEntry, ResolutionPreset, VideoPlayer,
@@ -40,6 +41,10 @@ enum UiCommand {
     RestoreHiddenInFolder(PathBuf),
     RescanLibrary,
     RefreshCatalogs,
+    SetMediaDuration {
+        infohash: String,
+        duration_secs: u64,
+    },
     PlayItem {
         item: MediaItem,
         peer_node_id: Option<String>,
@@ -286,6 +291,7 @@ pub struct TriangleApp {
     context_menu: Option<ContextMenuState>,
     local_paths: HashMap<String, String>,
     thumbnail_manager: ThumbnailManager,
+    duration_manager: DurationManager,
     status_error: Option<String>,
     node_starting: bool,
 }
@@ -352,6 +358,7 @@ impl TriangleApp {
 
         let video_player = VideoPlayer::new(&exe_dir, &cc.egui_ctx, &config.default_resolution);
         let thumbnail_manager = ThumbnailManager::new(&exe_dir, cc.egui_ctx.clone());
+        let duration_manager = DurationManager::new(&exe_dir, cc.egui_ctx.clone());
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let worker_cfg = config.clone();
@@ -450,6 +457,7 @@ impl TriangleApp {
             context_menu: None,
             local_paths: HashMap::new(),
             thumbnail_manager,
+            duration_manager,
             status_error: None,
             node_starting: true,
             config,
@@ -498,6 +506,22 @@ impl TriangleApp {
         let toast_msg = state.pending_toast.take();
         let stream_ready = state.pending_stream.take();
         drop(state);
+
+        for item in &mut self.local_items {
+            let local_path = self.local_paths.get(&item.infohash).map(String::as_str);
+            if let Some(secs) = self.duration_manager.get_or_request(
+                &item.infohash,
+                local_path,
+                item.duration_secs,
+            ) && item.duration_secs != Some(secs)
+            {
+                item.duration_secs = Some(secs);
+                let _ = self.cmd_tx.send(UiCommand::SetMediaDuration {
+                    infohash: item.infohash.clone(),
+                    duration_secs: secs,
+                });
+            }
+        }
 
         if let Some(msg) = toast_msg {
             self.show_toast(msg);
@@ -921,6 +945,7 @@ impl TriangleApp {
     fn trigger_sync(&mut self) {
         self.sync_anim_until = Some(Instant::now() + Duration::from_millis(1200));
         self.thumbnail_manager.clear_failed_and_stale();
+        self.duration_manager.clear_in_flight();
         let _ = self.cmd_tx.send(UiCommand::RefreshCatalogs);
     }
 
@@ -3845,11 +3870,15 @@ impl TriangleApp {
 
         // Bottom-right duration badge (omitted if duration is None or 0)
         let (clean_title, ext_badge) = display_title_and_ext(&item.title);
-        if let Some(dur_secs) = item.duration_secs.filter(|&s| s > 0) {
+        if let Some(dur_secs) = self.duration_manager.get_or_request(
+            &item.infohash,
+            local_path,
+            item.duration_secs,
+        ) {
             let dur_text = format_duration_badge(dur_secs);
             let badge_galley = p.layout_no_wrap(
                 dur_text,
-                egui::FontId::monospace(11.0),
+                egui::FontId::proportional(11.0),
                 egui::Color32::WHITE,
             );
             let badge_size = badge_galley.size() + egui::vec2(10.0, 4.0);
@@ -3862,8 +3891,8 @@ impl TriangleApp {
             );
             p.rect_filled(
                 badge_rect,
-                egui::CornerRadius::same(6),
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 204),
+                egui::CornerRadius::same(4),
+                egui::Color32::from_rgba_unmultiplied(15, 15, 15, 209),
             );
             p.galley(
                 egui::pos2(badge_rect.left() + 5.0, badge_rect.top() + 2.0),
@@ -5501,6 +5530,17 @@ impl eframe::App for TriangleApp {
 
         self.sync_from_shared_state(&ctx);
         self.thumbnail_manager.poll();
+        for (infohash, duration_secs) in self.duration_manager.poll() {
+            let _ = self.cmd_tx.send(UiCommand::SetMediaDuration {
+                infohash: infohash.clone(),
+                duration_secs,
+            });
+            for item in &mut self.local_items {
+                if item.infohash.eq_ignore_ascii_case(&infohash) {
+                    item.duration_secs = Some(duration_secs);
+                }
+            }
+        }
         if self.video_player.take_eof_reached() {
             ctx.request_repaint();
             self.advance_queue_on_eof();
@@ -5565,7 +5605,7 @@ fn format_duration_badge(total_secs: u64) -> String {
     if hrs > 0 {
         format!("{hrs}:{mins:02}:{secs:02}")
     } else {
-        format!("{mins}:{secs:02}")
+        format!("{mins:02}:{secs:02}")
     }
 }
 
@@ -6376,6 +6416,24 @@ async fn backend_loop(
                 )
                 .await;
                 poll_notify.notify_one();
+            }
+            UiCommand::SetMediaDuration {
+                infohash,
+                duration_secs,
+            } => {
+                if duration_secs > 0 {
+                    if let Some(n) = &node {
+                        n.set_media_duration(infohash.clone(), duration_secs);
+                    }
+                    library.set_duration_by_infohash(&infohash, duration_secs);
+                    if let Ok(mut guard) = shared_state.lock() {
+                        for item in &mut guard.local_items {
+                            if item.infohash.eq_ignore_ascii_case(&infohash) {
+                                item.duration_secs = Some(duration_secs);
+                            }
+                        }
+                    }
+                }
             }
             UiCommand::PlayItem { item, peer_node_id } => {
                 if let Some(n) = &node {

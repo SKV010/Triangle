@@ -42,7 +42,7 @@ object TriangleColors {
     val ElevatedSurface = Color(0xFF121212)
     val CardSurface = Color(0xFF181818)
     val ThumbnailPlaceholder = Color(0xFF141414)
-    val DurationPillBg = Color(0xCC000000)
+    val DurationPillBg = Color(0xCC0F0F0F)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFF9E9E9E)
     val StreamActiveGreen = Color(0xFF1B7A2B)
